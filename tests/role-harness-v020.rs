@@ -1336,6 +1336,43 @@ fn live_v020_all_four_harnesses_resident_runtime_ephemeral_sessions() {
             program.id(),
             reqs.len()
         );
+        // Every managed role run across all four harnesses must suppress unattended
+        // interactive human-prompt / desktop-only tools from the model's tool schema.
+        let forbidden_tools = [
+            "ask_user_question",
+            "question",
+            "request_user_input",
+            "request_user_input_async",
+            "request_permissions",
+            "present",
+            "plugin_manager",
+            "schedule_create",
+            "schedule_edit",
+            "schedule_list",
+            "schedule_view",
+        ];
+        for (req_idx, req) in reqs.iter().enumerate() {
+            if let Ok(payload) = serde_json::from_str::<Value>(&req.body)
+                && let Some(tools) = payload.get("tools").and_then(Value::as_array)
+            {
+                let names: Vec<&str> = tools
+                    .iter()
+                    .filter_map(|t| {
+                        t.get("name")
+                            .and_then(Value::as_str)
+                            .or_else(|| t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str))
+                    })
+                    .collect();
+                for forbidden in forbidden_tools {
+                    assert!(
+                        !names.contains(&forbidden),
+                        "{}: req[{req_idx}] unexpectedly exposed interactive tool `{forbidden}` in {:?}",
+                        program.id(),
+                        names
+                    );
+                }
+            }
+        }
         let canary = format!("WAKE_ONE_CANARY_{}", program.id().to_uppercase());
         assert!(
             !reqs[1].body.contains(&canary),
@@ -1359,4 +1396,321 @@ fn live_v020_all_four_harnesses_resident_runtime_ephemeral_sessions() {
         }
         engine.shutdown(Duration::from_secs(5));
     }
+}
+
+#[test]
+#[ignore = "live v0.2.1 headless DSH + real Forgejo >36 KiB UTF-8 pagination E2E: set GEWU_FORGEJO_BINARY and GEWU_V020_PROBE_ROOT"]
+fn live_v021_headless_dsh_paginates_36kib_chinese_issue_and_keeps_ledger_compact() {
+    let probe_root = PathBuf::from(
+        std::env::var("GEWU_V020_PROBE_ROOT")
+            .expect("set GEWU_V020_PROBE_ROOT=/path/to/probe"),
+    );
+    let scratch = Scratch::new("v021-dsh-pagination");
+    install_forgejo_from_env(&scratch.data());
+    stage_harness_from_probe(&scratch.data(), &probe_root, Program::Dsh);
+
+    // Build a >36 KiB (~40 KiB) UTF-8 Chinese issue body with a unique tail canary.
+    let mut long_body = String::new();
+    for i in 0..330 {
+        long_body.push_str(&format!(
+            "【消息#{i:04}】中文任务正文压力测试片段，用于验证无头执行引擎通过分页读取完整上下文。\n"
+        ));
+    }
+    let tail_canary = "TAIL_CANARY_中文尾部完整读取_V021";
+    long_body.push_str(tail_canary);
+    assert!(
+        long_body.len() > 36 * 1024 && long_body.len() < 45 * 1024,
+        "body len {}",
+        long_body.len()
+    );
+
+    // Scripted SSE replies driving real `dsh` to call `gewu_forgejo__forgejo_read_issue_or_pull`
+    // across 3 paginated chunks (offsets 0, 15000, 30000 with limit 16384), then stop.
+    let sse_tool_call = |id: &str, call_id: &str, args_json: &str| {
+        let chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "synthetic-model",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "mcp__gewu_forgejo__forgejo_read_issue_or_pull",
+                            "arguments": args_json
+                        }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        });
+        let finish = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "synthetic-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+        });
+        StubReply::sse(format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n"))
+    };
+    let sse_stop = |id: &str, text: &str| {
+        let chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 2,
+            "model": "synthetic-model",
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": text},
+                "finish_reason": null
+            }]
+        });
+        let finish = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": 2,
+            "model": "synthetic-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+        });
+        StubReply::sse(format!("data: {chunk}\n\ndata: {finish}\n\ndata: [DONE]\n\n"))
+    };
+
+    let model = Stub::start(vec![
+        sse_tool_call(
+            "m1",
+            "call_page_1",
+            &json!({"repository": "team/workspace", "number": 1, "body_offset": 0, "body_limit": 16384, "include_comments": false}).to_string(),
+        ),
+        sse_tool_call(
+            "m2",
+            "call_page_2",
+            &json!({"repository": "team/workspace", "number": 1, "body_offset": 15000, "body_limit": 16384, "include_comments": false}).to_string(),
+        ),
+        sse_tool_call(
+            "m3",
+            "call_page_3",
+            &json!({"repository": "team/workspace", "number": 1, "body_offset": 30000, "body_limit": 16384, "include_comments": false}).to_string(),
+        ),
+        sse_tool_call(
+            "m4",
+            "call_comments_1",
+            &json!({"repository": "team/workspace", "number": 1, "comment_offset": 0, "comment_limit": 20, "include_comments": true}).to_string(),
+        ),
+        sse_tool_call(
+            "m5",
+            "call_comments_2",
+            &json!({"repository": "team/workspace", "number": 1, "comment_offset": 20, "comment_limit": 20}).to_string(),
+        ),
+        sse_stop("m6", "PAGINATION_COMPLETE: read full >36 KiB Chinese issue body and all 25 comments."),
+    ]);
+    let base_url = model.url().trim_end_matches("/chat/completions").to_owned();
+    let key_file = scratch.path().join("model.key");
+    let inst_file = scratch.path().join("inst.md");
+    fs::write(&key_file, "sk-v021-dsh-pagination\n").expect("key");
+    fs::write(&inst_file, "Read issue #1 completely via pagination.\n").expect("inst");
+
+    let cfg = base_cmd(&scratch)
+        .args([
+            "--configure",
+            "--accept-terms",
+            "--add-role",
+            "reader",
+            "--agent",
+            "reader",
+            "--program",
+            "dsh",
+            "--protocol",
+            "chat-completions",
+            "--base-url",
+            &base_url,
+            "--model",
+            "synthetic-model",
+            "--api-key-file",
+            key_file.to_str().unwrap(),
+            "--wake-mode",
+            "periodic",
+            "--wake-interval",
+            "60",
+            "--context-mode",
+            "self",
+            "--instruction-file",
+            inst_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("configure reader");
+    assert!(
+        cfg.status.success(),
+        "configure failed: {}",
+        String::from_utf8_lossy(&cfg.stderr)
+    );
+
+    let layout = Layout::rooted_at(scratch.config())
+        .expect("layout")
+        .with_state_root(scratch.state())
+        .expect("state");
+    let mut options = EngineOptions::new(layout.clone(), scratch.data()).expect("options");
+    options.product_binary = PathBuf::from(binary());
+    let mut engine = engine::open_with(options).expect("open engine");
+
+    // Wait for bundled Forgejo and the `reader` role to finish provisioning so `team/workspace` exists.
+    wait_until("Forgejo and reader provisioned", Duration::from_secs(90), || {
+        engine.tick();
+        let b = engine.board();
+        b.forgejo.state == ForgejoState::Running
+            && b.forgejo.repositories >= 1
+            && b.agents
+                .iter()
+                .find(|a| a.name == "reader")
+                .is_some_and(|a| a.provisioning == Provisioning::Ready)
+    });
+    let forgejo_url = engine.board().forgejo.url.clone();
+    let admin_token = credentials::forgejo_admin_token(&layout.credentials_file())
+        .expect("read creds")
+        .expect("admin token");
+    let fj = ForgejoClient::new(&forgejo_url, admin_token, DEFAULT_TIMEOUT)
+        .expect("forgejo client");
+    let created = fj
+        .create_issue("team", "workspace", "超长中文任务测试", &long_body)
+        .expect("create >36 KiB issue");
+    assert_eq!(created.number, 1);
+    for idx in 1..=25 {
+        fj.comment_on_issue(
+            "team",
+            "workspace",
+            created.number,
+            &format!("PAGEMARK-{idx:02} 中文评论分页校验"),
+        )
+        .expect("post issue comment");
+    }
+
+    engine
+        .send(EngineCommand::Start {
+            name: "reader".to_owned(),
+        })
+        .expect("start reader");
+
+    wait_until("reader finishes paginated run", Duration::from_secs(120), || {
+        engine.tick();
+        engine
+            .board()
+            .agents
+            .iter()
+            .find(|a| a.name == "reader")
+            .is_some_and(|a| {
+                a.runs_total >= 1
+                    && !matches!(
+                        a.session,
+                        gewu_multiverse::engine_api::SessionState::Running { .. }
+                    )
+            })
+    });
+    engine.shutdown(Duration::from_secs(5));
+
+    let reqs = model.requests();
+    assert!(
+        reqs.len() >= 6,
+        "expected 6 model turns (3 body pages + 2 comment pages + final), got {}",
+        reqs.len()
+    );
+    // Verify DSH did not expose ask_user_question and did expose pagination schema.
+    let first_payload: Value = serde_json::from_str(&reqs[0].body).expect("json req[0]");
+    let tool_names: Vec<&str> = first_payload["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(
+        !tool_names.contains(&"ask_user_question"),
+        "ask_user_question still exposed: {tool_names:?}"
+    );
+    assert!(
+        tool_names.contains(&"mcp__gewu_forgejo__forgejo_read_issue_or_pull"),
+        "missing Forgejo read tool: {tool_names:?}"
+    );
+    // Verify the third body read actually delivered the tail canary past byte 36,000.
+    assert!(
+        reqs[3].body.contains(tail_canary),
+        "paginated DSH run did not receive tail canary (body_len={})! req[3] tail: {}",
+        long_body.len(),
+        &reqs[3].body[reqs[3].body.len().saturating_sub(1500)..]
+    );
+    // Verify real Forgejo 17.0.0 comment pagination across the 20-comment boundary:
+    // turn 4 (after m4) receives comments 1..=20 and advertises comment_offset=20;
+    // turn 5 (after m5) receives comments 21..=25 (NOT 1..=20 again) and keeps total=25.
+    let last_tool_content = |body: &str| -> String {
+        let payload: Value = serde_json::from_str(body).expect("turn json");
+        payload["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .rev()
+            .find(|m| m["role"].as_str() == Some("tool"))
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let page1_comments_msg = last_tool_content(&reqs[4].body);
+    assert!(
+        page1_comments_msg.contains("comments: total 25 (fetched 20 starting at offset 0)"),
+        "page1 comments header mismatch: {page1_comments_msg}"
+    );
+    assert!(page1_comments_msg.contains("PAGEMARK-01"), "{page1_comments_msg}");
+    assert!(page1_comments_msg.contains("PAGEMARK-20"), "{page1_comments_msg}");
+    assert!(!page1_comments_msg.contains("PAGEMARK-21"), "{page1_comments_msg}");
+    assert!(
+        page1_comments_msg.contains("comment_offset=20"),
+        "missing continuation footer: {page1_comments_msg}"
+    );
+
+    let page2_comments_msg = last_tool_content(&reqs[5].body);
+    assert!(
+        page2_comments_msg.contains("comments: total 25 (fetched 5 starting at offset 20)"),
+        "page2 comments header mismatch (must stay total 25): {page2_comments_msg}"
+    );
+    assert!(page2_comments_msg.contains("PAGEMARK-21"), "{page2_comments_msg}");
+    assert!(page2_comments_msg.contains("PAGEMARK-25"), "{page2_comments_msg}");
+    assert!(
+        !page2_comments_msg.contains("PAGEMARK-01"),
+        "comment_offset=20 looped back to comment 1: {page2_comments_msg}"
+    );
+    assert!(
+        !page2_comments_msg.contains("comments: total 40"),
+        "comment total inflated past 25: {page2_comments_msg}"
+    );
+    assert!(
+        page2_comments_msg.contains("(complete)]"),
+        "missing completion footer: {page2_comments_msg}"
+    );
+
+    // Verify persisted MCP ledger (`calls.jsonl`) kept every read outcome compact.
+    let mut found_ledger = false;
+    for entry in fs::read_dir(scratch.state().join("reader")).expect("reader state") {
+        let path = entry.expect("entry").path().join("mcp-state/calls.jsonl");
+        if path.is_file() {
+            found_ledger = true;
+            let text = fs::read_to_string(&path).expect("read calls.jsonl");
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(lines.len() >= 5, "expected >=5 ledger entries, got {}", lines.len());
+            for line in lines {
+                let rec: Value = serde_json::from_str(line).expect("ledger json");
+                if rec["tool"].as_str() == Some("forgejo_read_issue_or_pull") {
+                    let outcome = rec["outcome"].as_str().expect("outcome");
+                    assert!(
+                        outcome.len() < 700,
+                        "ledger read outcome not compacted: {} bytes",
+                        outcome.len()
+                    );
+                }
+            }
+        }
+    }
+    assert!(found_ledger, "expected persisted mcp-state/calls.jsonl");
 }

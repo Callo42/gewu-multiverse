@@ -120,7 +120,10 @@ use. Their authority is deliberately narrow:
 - `forgejo_list_assigned_issues` — read the open issues assigned to the agent's own
   account in its cloned repositories;
 - `forgejo_read_issue_or_pull` — read one issue or pull request and its comments,
-  bounded (8 KiB of body, 2 KiB of a comment, 20 comments) with the cut declared;
+  with bounded UTF-8-safe pagination (default 8 KiB of body, up to 16 KiB per call via
+  `body_offset`/`body_limit`; 2 KiB per comment, up to 20 per page via
+  `comment_offset`/`comment_limit`; continuation offsets are always declared, and the
+  persisted MCP ledger records only a compact redacted preview for successful reads);
 - `forgejo_comment` — write one comment, at most 8 KiB;
 - `forgejo_list_my_pull_requests` — read the agent's own open pull requests;
 - `forgejo_open_pull_request` — open a request from the clone's checked-out branch;

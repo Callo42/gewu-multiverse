@@ -45,6 +45,12 @@ pub const MAX_ISSUES: usize = 50;
 /// How many comments one read may return.
 pub const MAX_COMMENTS: usize = 20;
 
+/// Maximum JSON API response bytes read from Forgejo before failing closed.
+pub const MAX_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum unified diff bytes streamed from Forgejo for one pull request.
+pub const MAX_DIFF_READ_BYTES: usize = 128 * 1024;
+
 /// The name the tool gives an agent identity, before the agent's own name.
 pub const LOGIN_PREFIX: &str = "gewu-";
 
@@ -674,15 +680,26 @@ impl ForgejoClient {
         Ok(ids)
     }
 
-    /// Unified diff text of one pull request (stream-bounded to 128 KiB so huge
-    /// PR diffs can never OOM the supervisor or MCP bridge).
+    /// Unified diff text of one pull request (stream-bounded to [`MAX_DIFF_READ_BYTES`]
+    /// so huge PR diffs can never OOM the supervisor or MCP bridge).
     pub fn pull_diff(
         &self,
         namespace: &str,
         name: &str,
         number: u64,
     ) -> Result<String, ForgejoError> {
-        const MAX_DIFF_READ_BYTES: usize = 128 * 1024;
+        self.pull_diff_bounded(namespace, name, number)
+            .map(|(body, _)| body)
+    }
+
+    /// Unified diff text of one pull request plus whether the upstream diff exceeded
+    /// [`MAX_DIFF_READ_BYTES`] and was truncated at the fetch cap.
+    pub fn pull_diff_bounded(
+        &self,
+        namespace: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<(String, bool), ForgejoError> {
         let path = format!(
             "/api/v1/repos/{}/{}/pulls/{number}.diff",
             segment(namespace),
@@ -727,6 +744,11 @@ impl ForgejoClient {
                     .token
                     .redact(&format!("the diff reply body cannot be read: {error}")),
             })?;
+        let truncated_at_cap = buf.len() > MAX_DIFF_READ_BYTES;
+        if truncated_at_cap {
+            buf.truncate(MAX_DIFF_READ_BYTES);
+            trim_trailing_incomplete_utf8(&mut buf);
+        }
         let text = String::from_utf8_lossy(&buf);
         let body = self.token.redact(&text);
         self.last_2xx.set((200..=299).contains(&status));
@@ -747,7 +769,7 @@ impl ForgejoClient {
                 status,
                 message: reply_message(&body, 300),
             }),
-            _ => Ok(body),
+            _ => Ok((body, truncated_at_cap)),
         }
     }
 
@@ -990,7 +1012,29 @@ impl ForgejoClient {
         Ok(wire.into_iter().map(Issue::from).collect())
     }
 
-    /// The comments of one issue or pull request, oldest first, bounded.
+    /// All comments of one issue or pull request, oldest first, bounded by
+    /// `MAX_API_RESPONSE_BYTES`.
+    ///
+    /// Forgejo 17.0.0 ignores `page` and `limit` on the issue-comments endpoint and
+    /// returns the full list in one reply, so callers slice the returned vector locally
+    /// rather than relying on server-side pagination.
+    pub fn all_issue_comments(
+        &self,
+        namespace: &str,
+        name: &str,
+        number: u64,
+    ) -> Result<Vec<Comment>, ForgejoError> {
+        let path = format!(
+            "/api/v1/repos/{}/{}/issues/{number}/comments",
+            segment(namespace),
+            segment(name),
+        );
+        let body = self.get(&path)?;
+        let wire: Vec<WireComment> = parse(&body, &path)?;
+        Ok(wire.into_iter().map(Comment::from).collect())
+    }
+
+    /// The first `limit` comments of one issue or pull request, oldest first, bounded.
     pub fn issue_comments(
         &self,
         namespace: &str,
@@ -998,15 +1042,9 @@ impl ForgejoClient {
         number: u64,
         limit: usize,
     ) -> Result<Vec<Comment>, ForgejoError> {
-        let path = format!(
-            "/api/v1/repos/{}/{}/issues/{number}/comments?limit={}",
-            segment(namespace),
-            segment(name),
-            limit.min(MAX_COMMENTS)
-        );
-        let body = self.get(&path)?;
-        let wire: Vec<WireComment> = parse(&body, &path)?;
-        Ok(wire.into_iter().map(Comment::from).collect())
+        let mut comments = self.all_issue_comments(namespace, name, number)?;
+        comments.truncate(limit.min(MAX_COMMENTS));
+        Ok(comments)
     }
 
     /// Write one comment on an issue or pull request, as the token's account.
@@ -1438,20 +1476,33 @@ impl ForgejoClient {
             }
         };
         let status = response.status().as_u16();
-        let text =
-            response
-                .into_body()
-                .read_to_string()
-                .map_err(|error| ForgejoError::Transport {
-                    message: self
-                        .token
-                        .redact(&format!("the reply body cannot be read: {error}")),
-                })?;
-        let body = self.token.redact(&text);
-        // Ask first whether the instance accepted the request, before naming any
-        // failure: a 2xx whose body this client cannot parse is still an accepted
-        // write, and the tools' bound must count it (B2).
+        // Record 2xx before body validation so a write the server accepted still
+        // counts against the run's write bound even if the reply body is oversized
+        // or malformed (B2).
         self.last_2xx.set((200..=299).contains(&status));
+        let mut buf = Vec::new();
+        use std::io::Read;
+        response
+            .into_body()
+            .into_reader()
+            .take((MAX_API_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|error| ForgejoError::Transport {
+                message: self
+                    .token
+                    .redact(&format!("the reply body cannot be read: {error}")),
+            })?;
+        if buf.len() > MAX_API_RESPONSE_BYTES {
+            return Err(ForgejoError::MalformedReply {
+                problem: format!(
+                    "the reply body exceeded the {MAX_API_RESPONSE_BYTES}-byte safety bound"
+                ),
+            });
+        }
+        let text = String::from_utf8(buf).map_err(|_| ForgejoError::MalformedReply {
+            problem: "the reply body is not valid UTF-8".to_owned(),
+        })?;
+        let body = self.token.redact(&text);
         match status {
             401 => Err(ForgejoError::BadToken { status }),
             403 => match missing_scopes(&body) {
@@ -1480,6 +1531,32 @@ impl fmt::Debug for ForgejoClient {
             .field("base", &self.base)
             .field("token", &REDACTED)
             .finish()
+    }
+}
+
+/// Trim a partial trailing UTF-8 sequence left behind by byte-level stream truncation.
+fn trim_trailing_incomplete_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = buf[i];
+        if (b & 0xC0) != 0x80 {
+            let expected = if b < 0x80 {
+                1
+            } else if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                return;
+            };
+            if len - i < expected {
+                buf.truncate(i);
+            }
+            return;
+        }
     }
 }
 
@@ -2111,5 +2188,38 @@ mod tests {
         assert!(line.contains("root/demo"), "{line}");
         assert!(line.contains("private"), "{line}");
         assert!(line.contains("write"), "{line}");
+    }
+
+    #[test]
+    fn trim_trailing_incomplete_utf8_drops_partial_multibyte_char_only() {
+        let mut buf = "中文".as_bytes().to_vec();
+        buf.pop(); // leave 2 of 3 bytes of '文'
+        trim_trailing_incomplete_utf8(&mut buf);
+        assert_eq!(String::from_utf8(buf).expect("valid utf8"), "中");
+    }
+
+    #[test]
+    fn oversized_api_response_fails_closed_and_still_records_2xx() {
+        let huge = "a".repeat(MAX_API_RESPONSE_BYTES + 64);
+        let stub = crate::test_stub::Stub::start_routed(vec![crate::test_stub::Route::new(
+            "GET",
+            "/api/v1/repos/team/workspace/issues/99",
+            crate::test_stub::StubReply::json(huge),
+        )]);
+        let client = ForgejoClient::new(
+            &format!("http://{}", stub.addr()),
+            Secret::new("gw-test"),
+            DEFAULT_TIMEOUT,
+        )
+        .expect("client");
+        client.begin_write();
+        let err = client
+            .issue("team", "workspace", 99)
+            .expect_err("oversized body refused");
+        assert_eq!(err.class(), "malformed_reply");
+        assert!(
+            client.last_2xx(),
+            "2xx status must still be recorded before body-bound refusal"
+        );
     }
 }

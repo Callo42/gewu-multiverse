@@ -733,7 +733,8 @@ fn call_tool(
             tools.set_writes(reserved);
         }
     }
-    let record = ledger_record(name, &facts, &result, accepted, redactor, write);
+    let (record, client_outcome) =
+        ledger_record_with_reply(name, &facts, &result, accepted, redactor, write);
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -743,24 +744,47 @@ fn call_tool(
         .map_err(|error| format!("the protected MCP ledger cannot be written: {error}"))?;
     writeln!(file, "{record}")
         .map_err(|error| format!("the protected MCP ledger cannot be written: {error}"))?;
-    let content = json!([{ "type": "text", "text": record["outcome"] }]);
+    let content = json!([{ "type": "text", "text": client_outcome }]);
     let is_error = !record["ok"].as_bool().unwrap_or(false);
     Ok(json!({"content": content, "isError": is_error}))
 }
 
-/// The ledger line for one call.
+/// Maximum bytes of a successful read-tool outcome persisted inside `calls.jsonl`.
+///
+/// The full bounded tool reply is always returned to the MCP client, while the
+/// supervisor ledger only needs a compact preview (plus the leading no-work prefix
+/// for `forgejo_list_assigned_issues`), preventing paginated read loops from
+/// inflating `calls.jsonl` on disk or in supervisor memory.
+const LEDGER_READ_OUTCOME_MAX_BYTES: usize = 512;
+
+fn compact_ledger_read_outcome(redacted: &str) -> String {
+    if redacted.len() <= LEDGER_READ_OUTCOME_MAX_BYTES {
+        return redacted.to_owned();
+    }
+    let mut end = LEDGER_READ_OUTCOME_MAX_BYTES;
+    while end > 0 && !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}… [ledger truncated; {} bytes returned]",
+        &redacted[..end],
+        redacted.len()
+    )
+}
+
+/// The ledger line for one call (plus the full redacted text returned to the client).
 ///
 /// The result, not the call's arguments, names what was written: opening a pull
 /// request has no number in its arguments, but its reply carries the number, URL and
 /// branch that the run's work line needs. A refusal keeps the call's facts.
-fn ledger_record(
+fn ledger_record_with_reply(
     name: &str,
     facts: &forgejo_tools::CallFacts,
     result: &Result<forgejo_tools::ToolReply, String>,
     accepted: bool,
     redactor: &Secret,
     write: bool,
-) -> Value {
+) -> (Value, String) {
     let (ok, text, action, url, repository, number, branch) = match result {
         Ok(reply) => (
             true,
@@ -784,21 +808,39 @@ fn ledger_record(
             None,
         ),
     };
-    let outcome = redactor.redact(&text);
-    json!({
+    let client_outcome = redactor.redact(&text);
+    let ledger_outcome = if ok && !write {
+        compact_ledger_read_outcome(&client_outcome)
+    } else {
+        client_outcome.clone()
+    };
+    let record = json!({
         "ts": crate::time::rfc3339(crate::time::now_unix_ms()),
         "tool": name,
         "repository": repository.as_deref().map(|text| redactor.redact(text)),
         "number": number,
         "detail": redactor.redact(&facts.detail),
         "ok": ok,
-        "outcome": outcome,
+        "outcome": ledger_outcome,
         "action": action.map(|text| redactor.redact(text)),
         "url": url.as_deref().map(|text| redactor.redact(text)),
         "branch": branch.as_deref().map(|text| redactor.redact(text)),
         "write": write,
         "accepted": accepted,
-    })
+    });
+    (record, client_outcome)
+}
+
+#[cfg(test)]
+fn ledger_record(
+    name: &str,
+    facts: &forgejo_tools::CallFacts,
+    result: &Result<forgejo_tools::ToolReply, String>,
+    accepted: bool,
+    redactor: &Secret,
+    write: bool,
+) -> Value {
+    ledger_record_with_reply(name, facts, result, accepted, redactor, write).0
 }
 
 fn write_counter(path: &Path, writes: u32) -> std::io::Result<()> {
@@ -867,6 +909,79 @@ mod tests {
         }
         let text = instructions();
         assert!(text.contains("bound of 8 writes"));
+    }
+
+    #[test]
+    fn large_read_returns_full_text_to_client_but_stores_compact_redacted_preview_in_ledger() {
+        let secret = Secret::new("gw-super-secret-token-9999".to_owned());
+        let huge = format!(
+            "开头中文内容 {} 泄露测试 {} 结尾校验",
+            "数据".repeat(2500),
+            secret.expose()
+        );
+        let facts = forgejo_tools::CallFacts {
+            repository: Some("team/workspace".to_owned()),
+            number: Some(6),
+            detail: "no body".to_owned(),
+        };
+        let reply = forgejo_tools::ToolReply {
+            text: huge.clone(),
+            repository: Some("team/workspace".to_owned()),
+            number: Some(6),
+            action: None,
+            url: None,
+            branch: None,
+        };
+        let (record, client_text) = ledger_record_with_reply(
+            forgejo_tools::READ_ISSUE_OR_PULL,
+            &facts,
+            &Ok(reply),
+            false,
+            &secret,
+            false,
+        );
+        // Client receives the full redacted body (thousands of bytes).
+        assert!(client_text.len() > 10_000, "client len {}", client_text.len());
+        assert!(!client_text.contains(secret.expose()));
+        assert!(client_text.contains("结尾校验"));
+        // Persisted ledger outcome stays compact and redacted.
+        let ledger_outcome = record["outcome"].as_str().expect("ledger outcome");
+        assert!(
+            ledger_outcome.len() < 700,
+            "ledger outcome bloated: {}",
+            ledger_outcome.len()
+        );
+        assert!(ledger_outcome.contains("[ledger truncated;"));
+        assert!(!ledger_outcome.contains(secret.expose()));
+    }
+
+    #[test]
+    fn empty_assigned_issues_read_stays_intact_in_ledger_for_no_work_detection() {
+        let secret = Secret::new("tok".to_owned());
+        let facts = forgejo_tools::CallFacts {
+            repository: None,
+            number: None,
+            detail: "no body".to_owned(),
+        };
+        let msg = "no open issue is assigned to `gewu-coder` in the cloned repositories";
+        let reply = forgejo_tools::ToolReply {
+            text: msg.to_owned(),
+            repository: None,
+            number: None,
+            action: None,
+            url: None,
+            branch: None,
+        };
+        let (record, client_text) = ledger_record_with_reply(
+            forgejo_tools::LIST_ASSIGNED_ISSUES,
+            &facts,
+            &Ok(reply),
+            false,
+            &secret,
+            false,
+        );
+        assert_eq!(client_text, msg);
+        assert_eq!(record["outcome"], msg);
     }
 }
 
