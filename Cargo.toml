@@ -1,6 +1,6 @@
 [package]
 name = "gewu-multiverse"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 description = "A private internal GitHub (bundled Forgejo) paired with a customizable team of role-defined AI agents."

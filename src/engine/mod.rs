@@ -104,7 +104,7 @@ pub const TERMS_VERSION: u32 = 2;
 ///
 /// It stays inside what the product can observe and does not promise perfect shell
 /// interpretation or unconditional containment of detached processes.
-pub const WHATS_NEW: &str = "role-defined teams with tiered Forgejo permissions, local webhook wakes, per-role resident HarnessRuntime (dsh fresh default), and TUI auto-attach — existing v0.1.x configs keep builtin/periodic/least-privilege unchanged";
+pub const WHATS_NEW: &str = "role-defined teams with tiered Forgejo permissions, UTF-8-safe paginated Forgejo reads, non-interactive HarnessRuntime guards (dsh fresh default), local webhook wakes, and TUI auto-attach — existing v0.1.x configs keep builtin/periodic/least-privilege unchanged";
 
 /// The terms the first-run screen shows, one short item each. They are the product's
 /// fixed words, in the first-time reader's language.
