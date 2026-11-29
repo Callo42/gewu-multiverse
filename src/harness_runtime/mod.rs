@@ -1429,7 +1429,7 @@ impl DshSdkDriver {
         };
         let (request_ms, retry_delay_ms) = launch_budget(host.spec.timeout_secs);
         let mut overlay = format!(
-            "- id: agent-default-model\n  config:\n    provider: gewu\n    model: {}\n- id: llm-pi-ai\n  config:\n    providers:\n      gewu:\n        apiKeyEnv: GEWU_NATIVE_KEY\n        api: {}\n        baseURL: {}\n        timeoutMs: {}\n        streamIdleTimeoutMs: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 2\n          backoff:\n            initialDelayMs: {}\n            maxDelayMs: {}\n        models:\n          - id: {}\n- id: session-title-llm\n  disabled: true\n",
+            "- id: agent-default-model\n  config:\n    provider: gewu\n    model: {}\n- id: llm-pi-ai\n  config:\n    providers:\n      gewu:\n        apiKeyEnv: GEWU_NATIVE_KEY\n        api: {}\n        baseURL: {}\n        timeoutMs: {}\n        streamIdleTimeoutMs: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 2\n          backoff:\n            initialDelayMs: {}\n            maxDelayMs: {}\n        models:\n          - id: {}\n- id: session-title-llm\n  disabled: true\n- id: tool-ask-user\n  disabled: true\n- id: user-questions\n  disabled: true\n- id: present\n  disabled: true\n- id: tool-schedule\n  disabled: true\n- id: schedule\n  disabled: true\n- id: tool-plugin-manager\n  disabled: true\n",
             yaml_esc(&host.spec.model),
             yaml_esc(api),
             yaml_esc(&host.spec.base_url),
@@ -2094,7 +2094,7 @@ impl CodexAppServerDriver {
             .map(|p| format!("model_catalog_json = {}\n", toml_esc(&p.display().to_string())))
             .unwrap_or_default();
         let mut config = format!(
-            "{}model = {}\nmodel_provider = \"gewu\"\napproval_policy = \"never\"\nsandbox_mode = {}\nweb_search = \"disabled\"\n\n[sandbox_workspace_write]\nnetwork_access = true\n\n[features]\nplugins = false\nrecommended_plugins = false\nmulti_agent = false\n\n[model_providers.gewu]\nname = \"gewu\"\nbase_url = {}\nwire_api = \"responses\"\nrequest_max_retries = 2\nstream_max_retries = 2\nstream_idle_timeout_ms = {}\n\n[model_providers.gewu.auth]\ncommand = {}\nargs = [\"--print-native-key\", {}]\n",
+            "{}model = {}\nmodel_provider = \"gewu\"\napproval_policy = \"never\"\nsandbox_mode = {}\nweb_search = \"disabled\"\n\n[sandbox_workspace_write]\nnetwork_access = true\n\n[features]\nplugins = false\nrecommended_plugins = false\nmulti_agent = false\ntool_call_mcp_elicitation = false\n\n[model_providers.gewu]\nname = \"gewu\"\nbase_url = {}\nwire_api = \"responses\"\nrequest_max_retries = 2\nstream_max_retries = 2\nstream_idle_timeout_ms = {}\n\n[model_providers.gewu.auth]\ncommand = {}\nargs = [\"--print-native-key\", {}]\n",
             catalog,
             toml_esc(&host.spec.model),
             toml_esc(&sandbox),
@@ -2584,6 +2584,9 @@ impl OpencodeServeDriver {
                 }
             },
             "model": format!("gewu/{}", host.spec.model),
+            "permission": {
+                "question": "deny"
+            },
         });
         if !mcp_map.is_empty() {
             oc_cfg["mcp"] = Value::Object(mcp_map);

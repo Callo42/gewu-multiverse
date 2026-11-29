@@ -9,7 +9,14 @@ The supervisor owns the run boundary: the workspace, the saved connection/key, t
 instruction, the prior declared steps, the Forgejo MCP bridge, the transcript and the
 durable ending. The native program owns its model turns, its tools, its retries, its
 compaction and its session. The product does not implement a second model loop,
-rewrite the native prompt, or write into a native session store.
+rewrite the native prompt, or write into a native session store. Because every managed
+role run executes unattended without an interactive terminal answerer (both in TUI and
+`--headless` mode), the supervisor uniformly suppresses interactive human-prompt and
+desktop-only tools across all four harnesses (`dsh` disables `tool-ask-user`,
+`user-questions`, `present`, `tool-schedule`, `schedule`, and `tool-plugin-manager` via
+read-only overlay; `opencode` denies the `question` permission; `codex` disables
+`tool_call_mcp_elicitation` and strips `request_user_input` / `request_permissions` in
+the Responses bridge; `pi` exposes only `read`, `bash`, `edit`, and `write`).
 
 ## Pinned programs
 

@@ -706,3 +706,130 @@ fn a_managed_token_is_renewed() {
     );
     println!("renewal revoked {first_name:?}: the old token answers 401 and is no longer listed");
 }
+
+#[test]
+#[ignore = "live Forgejo: run with GEWU_FORGEJO_BIN=... cargo test --test forgejo -- --ignored"]
+fn forgejo_17_comment_pagination_reaches_tail_beyond_20_comments() {
+    let fj = TestForgejo::start("comment-pagination");
+    fj.create_user("root", ADMIN_PASSWORD, true);
+    let admin = fj.access_token_for("root");
+    fj.create_repo(&admin, "comments-test", false);
+    let admin_client = ForgejoClient::new(&fj.url, Secret::new(&admin), DEFAULT_TIMEOUT)
+        .expect("admin client");
+    let issue = admin_client
+        .create_issue("root", "comments-test", "25 comments test", "short body")
+        .expect("create issue");
+    for idx in 1..=25 {
+        admin_client
+            .comment_on_issue(
+                "root",
+                "comments-test",
+                issue.number,
+                &format!("PAGEMARK-{idx:02} body"),
+            )
+            .expect("create comment");
+    }
+
+    let ws_root = forgejo_support::scratch("comment-pagination-ws");
+    let clone_dir = ws_root.join("comments-test");
+    fs::create_dir_all(&clone_dir).expect("clone dir");
+    git(&clone_dir, &["init", "-q"]);
+    let mut tools = gewu_multiverse::forgejo_tools::ForgejoTools::new(
+        gewu_multiverse::run::RunForgejo {
+            url: fj.url.clone(),
+            login: "root".to_owned(),
+            repositories: vec![gewu_multiverse::run::RunForgejoRepository {
+                full_name: "root/comments-test".to_owned(),
+                directory: "comments-test".to_owned(),
+            }],
+        },
+        &*ws_root,
+        "reader",
+        Secret::new(&admin),
+    );
+
+    let page1 = tools
+        .execute(
+            gewu_multiverse::forgejo_tools::READ_ISSUE_OR_PULL,
+            &serde_json::json!({
+                "repository": "root/comments-test",
+                "number": issue.number,
+                "comment_offset": 0,
+                "comment_limit": 20
+            })
+            .to_string(),
+        )
+        .expect("page 1");
+    assert!(
+        page1
+            .text
+            .contains("comments: total 25 (fetched 20 starting at offset 0)"),
+        "{}",
+        page1.text
+    );
+    for idx in 1..=20 {
+        assert!(page1.text.contains(&format!("PAGEMARK-{idx:02}")), "{}", page1.text);
+    }
+    assert!(!page1.text.contains("PAGEMARK-21"), "{}", page1.text);
+    assert!(page1.text.contains("comment_offset=20"), "{}", page1.text);
+
+    let page2 = tools
+        .execute(
+            gewu_multiverse::forgejo_tools::READ_ISSUE_OR_PULL,
+            &serde_json::json!({
+                "repository": "root/comments-test",
+                "number": issue.number,
+                "comment_offset": 20,
+                "comment_limit": 20
+            })
+            .to_string(),
+        )
+        .expect("page 2");
+    assert!(
+        page2
+            .text
+            .contains("comments: total 25 (fetched 5 starting at offset 20)"),
+        "{}",
+        page2.text
+    );
+    for idx in 21..=25 {
+        assert!(page2.text.contains(&format!("PAGEMARK-{idx:02}")), "{}", page2.text);
+    }
+    for idx in 1..=20 {
+        assert!(
+            !page2.text.contains(&format!("PAGEMARK-{idx:02}")),
+            "unexpected duplicate comment {idx} at offset=20: {}",
+            page2.text
+        );
+    }
+    assert!(!page2.text.contains("comments: total 40"), "{}", page2.text);
+    assert!(page2.text.contains("(complete)]"), "{}", page2.text);
+
+    let page3 = tools
+        .execute(
+            gewu_multiverse::forgejo_tools::READ_ISSUE_OR_PULL,
+            &serde_json::json!({
+                "repository": "root/comments-test",
+                "number": issue.number,
+                "comment_offset": 40,
+                "comment_limit": 20
+            })
+            .to_string(),
+        )
+        .expect("page 3");
+    assert!(
+        page3
+            .text
+            .contains("comments: total 25 (fetched 0 starting at offset 40)"),
+        "{}",
+        page3.text
+    );
+    assert!(
+        page3
+            .text
+            .contains("[comment_offset 40 is at or past end of comments; total 25 comments]"),
+        "{}",
+        page3.text
+    );
+    assert!(!page3.text.contains("comments: total 60"), "{}", page3.text);
+}

@@ -278,14 +278,43 @@ pub(crate) fn forgejo_tools() -> Vec<ToolSpec> {
             kind: "function",
             function: FunctionSpec {
                 name: crate::forgejo_tools::READ_ISSUE_OR_PULL,
-                description: "Read one issue or pull request, with its comments, from a \
-                    repository cloned into your workspace. The body is cut at 8 KiB, a \
-                    comment at 2 KiB, at most 20 comments, and the result says what was cut.",
+                description: "Read one issue or pull request, with bounded UTF-8-safe pagination \
+                    for long bodies and comments, from a repository cloned into your workspace. \
+                    Defaults return up to 8 KiB of body and up to 20 comments (each cut at 2 KiB); \
+                    pass `body_offset` (and optional `body_limit` up to 16384) to read remaining \
+                    body chunks losslessly, or `comment_offset` / `comment_limit` to page through \
+                    comments.",
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
                         "repository": repository(),
-                        "number": number()
+                        "number": number(),
+                        "body_offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Optional UTF-8 byte offset to resume reading a truncated body (default 0). When > 0, comments are omitted by default unless `include_comments` is true."
+                        },
+                        "body_limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 16384,
+                            "description": "Optional max body bytes for this call (default 8192, max 16384)."
+                        },
+                        "include_comments": {
+                            "type": "boolean",
+                            "description": "Whether to include comments in this reply (default true when body_offset == 0, false when body_offset > 0)."
+                        },
+                        "comment_offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Optional 0-based comment index to start reading from (default 0). When > 0 and body_offset is omitted, the body is omitted so full space goes to comments."
+                        },
+                        "comment_limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 20,
+                            "description": "Optional max comments to fetch for this call (default 20, max 20)."
+                        }
                     },
                     "required": ["repository", "number"],
                     "additionalProperties": false
@@ -499,12 +528,23 @@ pub(crate) fn forgejo_tools_for_permissions(
                 kind: "function",
                 function: FunctionSpec {
                     name: crate::forgejo_tools::READ_PULL_DIFF,
-                    description: "Read the unified diff of a pull request in a cloned repository (bounded). Read only.",
+                    description: "Read the unified diff of a pull request in a cloned repository with bounded UTF-8-safe byte pagination (up to 16 KiB per call across up to 128 KiB fetched from Forgejo). Read only.",
                     parameters: serde_json::json!({
                         "type": "object",
                         "properties": {
                             "repository": repository(),
-                            "number": number()
+                            "number": number(),
+                            "diff_offset": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "description": "Optional byte offset into the pull request diff to continue reading (default 0)."
+                            },
+                            "diff_limit": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 16384,
+                                "description": "Optional max diff bytes to return for this call (default 16384, max 16384)."
+                            }
                         },
                         "required": ["repository", "number"],
                         "additionalProperties": false

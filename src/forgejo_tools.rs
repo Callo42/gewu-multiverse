@@ -37,14 +37,23 @@ use crate::workspace;
 /// does not. Reads do not count and continue after the bound.
 pub const WRITE_BOUND: u32 = 8;
 
-/// The most of an issue's or pull request's body one read returns.
+/// The default bytes of an issue's or pull request's body one read returns.
 pub const READ_BODY_BYTES: usize = 8 * 1024;
+
+/// The maximum bytes of an issue's or pull request's body one paginated read may request.
+pub const MAX_READ_BODY_BYTES: usize = 16 * 1024;
 
 /// The most of one comment's body one read returns.
 pub const READ_COMMENT_BYTES: usize = 2 * 1024;
 
 /// The most comments one read returns.
 pub const READ_COMMENT_COUNT: usize = 20;
+
+/// The maximum bytes of a pull request diff one paginated read returns.
+pub const MAX_READ_DIFF_BYTES: usize = MAX_TOOL_OUTPUT;
+
+/// The maximum comment offset accepted by `forgejo_read_issue_or_pull`.
+const MAX_COMMENT_OFFSET: usize = 20_000;
 
 /// The most bytes one comment may write.
 pub const WRITE_COMMENT_BYTES: usize = 8 * 1024;
@@ -621,76 +630,199 @@ impl ForgejoTools {
         })
     }
 
-    /// One issue or pull request with its comments, bounded and declaring the cut.
+    /// One issue or pull request with bounded, UTF-8-safe pagination for both body and comments.
     fn read_issue_or_pull(&self, args: &serde_json::Value) -> Result<ToolReply, String> {
+        reject_unknown_keys(
+            args,
+            &[
+                "repository",
+                "number",
+                "body_offset",
+                "body_limit",
+                "include_comments",
+                "comment_offset",
+                "comment_limit",
+            ],
+            READ_ISSUE_OR_PULL,
+        )?;
         let repository = self.repository_arg(args)?;
         let number = self.number(args)?;
+        let body_offset_arg = optional_usize_arg(args, "body_offset", 0)?;
+        let body_limit_arg = optional_usize_arg(args, "body_limit", 1)?;
+        let include_comments_arg = optional_bool_arg(args, "include_comments")?;
+        let comment_offset_arg = optional_usize_arg(args, "comment_offset", 0)?;
+        let comment_limit_arg = optional_usize_arg(args, "comment_limit", 1)?;
+
+        let body_offset = body_offset_arg.unwrap_or(0);
+        let body_limit = body_limit_arg
+            .unwrap_or(READ_BODY_BYTES)
+            .clamp(1, MAX_READ_BODY_BYTES);
+        let comment_offset = comment_offset_arg.unwrap_or(0);
+        if comment_offset > MAX_COMMENT_OFFSET {
+            return Err(sentence(format!(
+                "`comment_offset` must be at most {MAX_COMMENT_OFFSET} (got {comment_offset})"
+            )));
+        }
+        let comment_limit = comment_limit_arg
+            .unwrap_or(READ_COMMENT_COUNT)
+            .clamp(1, READ_COMMENT_COUNT);
+
+        let comment_paging_requested =
+            comment_offset_arg.is_some() || comment_limit_arg.is_some();
+        let body_paging_requested = body_offset_arg.is_some() || body_limit_arg.is_some();
+        let include_body = if comment_offset > 0 && !body_paging_requested {
+            false
+        } else {
+            true
+        };
+        let include_comments = match include_comments_arg {
+            Some(v) => v,
+            None => body_offset == 0 || comment_paging_requested,
+        };
+
         let (owner, name) = self.split_repository(&repository)?;
         self.repository(&repository)?;
         let client = self.client()?;
         let issue = client
             .issue(&owner, &name, number)
             .map_err(|error| self.error_sentence(error))?;
-        let comments = client
-            .issue_comments(&owner, &name, number, READ_COMMENT_COUNT)
-            .map_err(|error| self.error_sentence(error))?;
         let kind = if issue.pull_request_url.is_some() {
             "pull request"
         } else {
             "issue"
         };
-        let mut text = format!(
-            "{repository}#{number} [{kind}, {}] {}\nopened by {} — updated {}\n",
-            issue.state,
-            issue.title,
+        let (safe_title, _) = bounded(&issue.title, 512);
+        let (safe_author, _) = bounded(
             issue.author.as_deref().unwrap_or("an unnamed account"),
-            issue.updated_at.as_deref().unwrap_or("unknown"),
+            128,
+        );
+        let (safe_updated, _) = bounded(issue.updated_at.as_deref().unwrap_or("unknown"), 64);
+        let mut text = format!(
+            "{repository}#{number} [{kind}, {}] {safe_title}\nopened by {safe_author} — updated {safe_updated}\n",
+            issue.state,
         );
         if let Some(url) = issue
             .pull_request_url
             .as_deref()
             .or(issue.html_url.as_deref())
         {
-            text.push_str(&format!("{url}\n"));
+            let (safe_url, _) = bounded(url, 512);
+            text.push_str(&format!("{safe_url}\n"));
         }
-        match issue.body.as_deref().map(str::trim) {
-            Some(body) if !body.is_empty() => {
-                let (body, cut) = bounded(body, READ_BODY_BYTES);
-                text.push_str(&format!("\n{body}\n"));
-                if cut {
+
+        let trimmed_body = issue.body.as_deref().map(str::trim).unwrap_or("");
+        let total_body_bytes = trimmed_body.len();
+        if include_body {
+            if trimmed_body.is_empty() {
+                text.push_str("\n(no body)\n");
+            } else if body_offset >= total_body_bytes {
+                text.push_str(&format!(
+                    "\n(body_offset {body_offset} is at or past end of body; total {total_body_bytes} bytes)\n"
+                ));
+            } else {
+                let (slice, start, end) = utf8_slice(trimmed_body, body_offset, body_limit);
+                text.push_str(&format!("\n{slice}\n"));
+                if end < total_body_bytes {
                     text.push_str(&format!(
-                        "\n[body truncated after {READ_BODY_BYTES} bytes]\n"
+                        "\n[body truncated after {} bytes (bytes {start}..{end} of {total_body_bytes}); call {READ_ISSUE_OR_PULL} with body_offset={end} to continue]\n",
+                        slice.len()
+                    ));
+                } else if body_offset > 0 || body_limit_arg.is_some() {
+                    text.push_str(&format!(
+                        "\n[body bytes {start}..{end} of {total_body_bytes} (complete)]\n"
                     ));
                 }
             }
-            _ => text.push_str("\n(no body)\n"),
-        }
-        text.push_str(&format!("\ncomments: {}\n", comments.len()));
-        for comment in &comments {
-            let (body, cut) = bounded(&comment.body, READ_COMMENT_BYTES);
+        } else {
             text.push_str(&format!(
-                "\n— {} at {} ({})\n{body}\n",
-                comment.author.as_deref().unwrap_or("an unnamed account"),
-                comment.created_at.as_deref().unwrap_or("unknown"),
-                comment.html_url.as_deref().unwrap_or("no web URL"),
+                "\n(body omitted while paginating comments; total {total_body_bytes} bytes — pass body_offset=0 to read body)\n"
             ));
-            if cut {
+        }
+
+        if include_comments {
+            let all_comments = match client.all_issue_comments(&owner, &name, number) {
+                Ok(comments) => comments,
+                Err(ForgejoError::MalformedReply { ref problem })
+                    if problem.contains("safety bound") =>
+                {
+                    return Err(sentence(format!(
+                        "cannot paginate comments for {repository}#{number}: the comment list exceeded the {}-byte API safety bound (pass `include_comments: false` to read the issue body alone)",
+                        forgejo::MAX_API_RESPONSE_BYTES
+                    )));
+                }
+                Err(error) => return Err(self.error_sentence(error)),
+            };
+            let total_comments = all_comments.len();
+            let comments: Vec<forgejo::Comment> = all_comments
+                .into_iter()
+                .skip(comment_offset)
+                .take(comment_limit)
+                .collect();
+            text.push_str(&format!(
+                "\ncomments: total {total_comments} (fetched {} starting at offset {comment_offset})\n",
+                comments.len()
+            ));
+            if total_comments > 0 && comment_offset >= total_comments {
                 text.push_str(&format!(
-                    "[comment truncated after {READ_COMMENT_BYTES} bytes]\n"
+                    "\n[comment_offset {comment_offset} is at or past end of comments; total {total_comments} comments]\n"
                 ));
+            } else {
+                // Reserve space so continuation metadata is never amputated.
+                const FOOTER_RESERVE: usize = 240;
+                let reply_ceiling = MAX_TOOL_OUTPUT
+                    .max(text.len() + READ_COMMENT_BYTES + 600)
+                    .min(24 * 1024);
+                let mut shown: usize = 0;
+                let mut cut_by_budget = false;
+                for comment in &comments {
+                    let (body, cut) = bounded(&comment.body, READ_COMMENT_BYTES);
+                    let (safe_c_author, _) = bounded(
+                        comment.author.as_deref().unwrap_or("an unnamed account"),
+                        128,
+                    );
+                    let (safe_c_created, _) =
+                        bounded(comment.created_at.as_deref().unwrap_or("unknown"), 64);
+                    let (safe_c_url, _) =
+                        bounded(comment.html_url.as_deref().unwrap_or("no web URL"), 512);
+                    let mut entry = format!(
+                        "\n— {safe_c_author} at {safe_c_created} ({safe_c_url})\n{body}\n",
+                    );
+                    if cut {
+                        entry.push_str(&format!(
+                            "[comment truncated after {READ_COMMENT_BYTES} bytes]\n"
+                        ));
+                    }
+                    if shown > 0 && text.len() + entry.len() + FOOTER_RESERVE > reply_ceiling {
+                        cut_by_budget = true;
+                        break;
+                    }
+                    text.push_str(&entry);
+                    shown += 1;
+                }
+                let next_comment_offset = comment_offset + shown;
+                if cut_by_budget || total_comments > next_comment_offset {
+                    if shown > 0 {
+                        text.push_str(&format!(
+                            "\n[showing comments {}..={} of {total_comments}; call {READ_ISSUE_OR_PULL} with comment_offset={next_comment_offset} to continue]\n",
+                            comment_offset + 1,
+                            next_comment_offset
+                        ));
+                    }
+                } else if shown > 0 && comment_offset > 0 {
+                    text.push_str(&format!(
+                        "\n[showing comments {}..={} of {total_comments} (complete)]\n",
+                        comment_offset + 1,
+                        next_comment_offset
+                    ));
+                }
             }
-        }
-        if issue.comments > comments.len() as u64 {
+        } else {
             text.push_str(&format!(
-                "\n[{} more comments were not shown]\n",
-                issue.comments - comments.len() as u64
+                "\n(comments omitted; total {} — pass include_comments=true or comment_offset=0 to read)\n",
+                issue.comments
             ));
         }
-        let (text, cut) = bounded(&text, MAX_TOOL_OUTPUT);
-        let mut text = text;
-        if cut {
-            text.push_str("\n[result truncated at the tool's output bound]");
-        }
+
         Ok(ToolReply {
             text,
             repository: Some(repository),
@@ -1251,19 +1383,61 @@ impl ForgejoTools {
         })
     }
 
-    /// Review: read the unified diff of one pull request (bounded).
+    /// Review: read the unified diff of one pull request with UTF-8-safe byte pagination.
     fn read_pull_diff(&self, args: &serde_json::Value) -> Result<ToolReply, String> {
+        reject_unknown_keys(
+            args,
+            &["repository", "number", "diff_offset", "diff_limit"],
+            READ_PULL_DIFF,
+        )?;
         let repository = self.repository_arg(args)?;
         let number = self.number(args)?;
+        let diff_offset = optional_usize_arg(args, "diff_offset", 0)?.unwrap_or(0);
+        let diff_limit = optional_usize_arg(args, "diff_limit", 1)?
+            .unwrap_or(MAX_READ_DIFF_BYTES)
+            .clamp(1, MAX_READ_DIFF_BYTES);
         let (owner, name) = self.split_repository(&repository)?;
         self.repository(&repository)?;
         let client = self.client()?;
-        let diff = client
-            .pull_diff(&owner, &name, number)
+        let (diff, hit_fetch_cap) = client
+            .pull_diff_bounded(&owner, &name, number)
             .map_err(|error| self.error_sentence(error))?;
-        let (mut text, cut) = bounded(&diff, MAX_TOOL_OUTPUT);
-        if cut {
-            text.push_str("\n[diff truncated at the tool's output bound]");
+        let total_bytes = diff.len();
+        let mut text = if diff.is_empty() {
+            "(empty diff)".to_owned()
+        } else if diff_offset >= total_bytes {
+            format!(
+                "(diff_offset {diff_offset} is at or past end of fetched diff; total {total_bytes} bytes)"
+            )
+        } else {
+            let (slice, start, end) = utf8_slice(&diff, diff_offset, diff_limit);
+            let mut out = slice.to_owned();
+            if end < total_bytes {
+                let cap_note = if hit_fetch_cap {
+                    format!(
+                        "; upstream diff exceeded {}-byte fetch cap",
+                        forgejo::MAX_DIFF_READ_BYTES
+                    )
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "\n[diff truncated (bytes {start}..{end} of {total_bytes}{cap_note}); call {READ_PULL_DIFF} with diff_offset={end} to continue]"
+                ));
+            } else if hit_fetch_cap {
+                out.push_str(&format!(
+                    "\n[diff bytes {start}..{end} of {total_bytes} (reached {}-byte fetch cap; inspect local git diff for remainder)]",
+                    forgejo::MAX_DIFF_READ_BYTES
+                ));
+            } else if diff_offset > 0 {
+                out.push_str(&format!(
+                    "\n[diff bytes {start}..{end} of {total_bytes} (complete)]"
+                ));
+            }
+            out
+        };
+        if diff.is_empty() && hit_fetch_cap {
+            text.push_str("\n[upstream diff reached fetch cap]");
         }
         Ok(ToolReply {
             text,
@@ -1546,6 +1720,88 @@ pub fn sentence(mut text: String) -> String {
 fn bounded(text: &str, limit: usize) -> (String, bool) {
     let (text, cut) = bounded_with_flag(text, limit);
     (text, cut)
+}
+
+/// Slice `text` starting at byte `offset` for up to `limit` bytes, snapping both
+/// endpoints cleanly to UTF-8 character boundaries and guaranteeing forward progress
+/// (`end > start`) whenever `start < text.len()` and `limit >= 1`.
+fn utf8_slice(text: &str, offset: usize, limit: usize) -> (&str, usize, usize) {
+    let total = text.len();
+    if offset >= total || limit == 0 {
+        let pos = offset.min(total);
+        return ("", pos, pos);
+    }
+    let mut start = offset;
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = start.saturating_add(limit).min(total);
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // If `limit` was smaller than the single multi-byte character at `start`,
+    // advance to the next char boundary so pagination always makes forward progress.
+    if end == start {
+        end = start + 1;
+        while end < total && !text.is_char_boundary(end) {
+            end += 1;
+        }
+    }
+    (&text[start..end], start, end)
+}
+
+fn reject_unknown_keys(
+    args: &serde_json::Value,
+    allowed: &[&str],
+    tool_name: &str,
+) -> Result<(), String> {
+    if let Some(map) = args.as_object() {
+        for key in map.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(sentence(format!(
+                    "unknown argument `{key}` for `{tool_name}`; allowed arguments are {}",
+                    allowed.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn optional_usize_arg(
+    args: &serde_json::Value,
+    key: &str,
+    min_value: usize,
+) -> Result<Option<usize>, String> {
+    let Some(raw) = args.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(val) = raw.as_u64() else {
+        return Err(sentence(format!(
+            "`{key}` must be a non-negative integer (>= {min_value})"
+        )));
+    };
+    let val = usize::try_from(val)
+        .map_err(|_| sentence(format!("`{key}` is out of range")))?;
+    if val < min_value {
+        return Err(sentence(format!("`{key}` must be at least {min_value}")));
+    }
+    Ok(Some(val))
+}
+
+fn optional_bool_arg(args: &serde_json::Value, key: &str) -> Result<Option<bool>, String> {
+    let Some(raw) = args.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    raw.as_bool()
+        .map(Some)
+        .ok_or_else(|| sentence(format!("`{key}` must be a boolean (`true` or `false`)")))
 }
 
 fn bounded_with_flag(text: &str, limit: usize) -> (String, bool) {
@@ -1868,5 +2124,442 @@ mod tests {
         );
         let err = tools.repository("team/workspace").expect_err("symlink refused");
         assert!(err.contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn utf8_slice_handles_cjk_boundaries_mid_char_offsets_and_forward_progress() {
+        // 3-byte Chinese chars + 4-byte emoji.
+        let sample = "中文测试🎉数据流分段校验";
+        // Mid-character offset (byte 1 is inside '中') snaps backward to byte 0.
+        let (s1, start1, end1) = utf8_slice(sample, 1, 6);
+        assert_eq!(start1, 0);
+        assert_eq!(s1, "中文");
+        assert_eq!(end1, 6);
+        // Tiny limit smaller than a 4-byte emoji still advances one full character.
+        let emoji_off = "中文测试".len();
+        let (s2, start2, end2) = utf8_slice(sample, emoji_off, 1);
+        assert_eq!(start2, emoji_off);
+        assert_eq!(s2, "🎉");
+        assert_eq!(end2, emoji_off + 4);
+        // Reassemble entire string chunk-by-chunk with arbitrary odd byte limit.
+        let mut rebuilt = String::new();
+        let mut off = 0usize;
+        while off < sample.len() {
+            let (chunk, st, en) = utf8_slice(sample, off, 5);
+            assert_eq!(st, off);
+            assert!(en > st);
+            rebuilt.push_str(chunk);
+            off = en;
+        }
+        assert_eq!(rebuilt, sample);
+    }
+
+    fn setup_cloned_repo(tag: &str) -> (PathBuf, PathBuf) {
+        let root = crate::test_support::scratch_root(tag);
+        let ws = root.join("ws");
+        let repo = ws.join("workspace");
+        std::fs::create_dir_all(repo.join(".git")).expect("fake git dir");
+        (root, ws)
+    }
+
+    #[test]
+    fn read_issue_paginates_over_36kib_chinese_body_losslessly_and_pages_comments() {
+        let (root, ws) = setup_cloned_repo("paginate-cjk-issue");
+        // Build a >36 KiB UTF-8 Chinese body with distinct numbered markers including tail.
+        let mut long_body = String::new();
+        for i in 0..700 {
+            long_body.push_str(&format!(
+                "【记录#{i:04}】中文上下文内容分段测试，确保尾部的路由与最新用户消息绝不会静默丢失。\n"
+            ));
+        }
+        long_body.push_str("TAIL_CANARY_中文尾部完整抵达_END");
+        assert!(long_body.len() > 36 * 1024, "body len {}", long_body.len());
+
+        // 25 comments (> 20 per-call cap), returned as one full JSON array just like
+        // Forgejo 17.0.0's unpaginated issue-comments endpoint.
+        let all_comments: Vec<serde_json::Value> = (1..=25)
+            .map(|i| {
+                let body = if i <= 20 {
+                    format!("评论第{i:02}条：{}", "甲".repeat(450))
+                } else {
+                    format!("评论第{i:02}条：尾部评论校验")
+                };
+                serde_json::json!({
+                    "id": i,
+                    "body": body,
+                    "html_url": format!("http://127.0.0.1/team/workspace/issues/7#issuecomment-{i}"),
+                    "user": {"login": if i <= 20 { "alice" } else { "bob" }},
+                    "created_at": if i <= 20 { "2026-11-30T00:00:00Z" } else { "2026-11-30T00:10:00Z" }
+                })
+            })
+            .collect();
+
+        let stub = crate::test_stub::Stub::start_routed(vec![
+            crate::test_stub::Route::new(
+                "GET",
+                "/api/v1/repos/team/workspace/issues/7/comments",
+                crate::test_stub::StubReply::json(serde_json::Value::Array(all_comments).to_string()),
+            ),
+            crate::test_stub::Route::new(
+                "GET",
+                "/api/v1/repos/team/workspace/issues/7",
+                crate::test_stub::StubReply::json(
+                    serde_json::json!({
+                        "number": 7,
+                        "title": "长中文任务正文",
+                        "body": long_body,
+                        "state": "open",
+                        "html_url": "http://127.0.0.1/team/workspace/issues/7",
+                        "user": {"login": "ops"},
+                        "updated_at": "2026-11-30T00:00:00Z",
+                        "comments": 25
+                    })
+                    .to_string(),
+                ),
+            ),
+        ]);
+
+        let mut tools = ForgejoTools::new(
+            crate::run::RunForgejo {
+                url: format!("http://{}", stub.addr()),
+                login: "gewu-coder".to_owned(),
+                repositories: vec![crate::run::RunForgejoRepository {
+                    full_name: "team/workspace".to_owned(),
+                    directory: "workspace".to_owned(),
+                }],
+            },
+            &ws,
+            "coder",
+            Secret::new("tok-test"),
+        );
+
+        // 1. Default call stays conservative (<= 8 KiB body) and emits body_offset continuation.
+        let first = tools
+            .execute(
+                READ_ISSUE_OR_PULL,
+                &serde_json::json!({"repository": "team/workspace", "number": 7}).to_string(),
+            )
+            .expect("default read succeeds");
+        assert!(first.text.contains("body truncated after"), "{}", first.text);
+        assert!(first.text.contains("body_offset="), "{}", first.text);
+        assert!(first.text.contains("comment_offset="), "{}", first.text);
+
+        // 2. Paginate the entire >36 KiB body using body_offset + body_limit=16384 and reassemble.
+        let mut rebuilt = String::new();
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages <= 10, "too many body pages");
+            let reply = tools
+                .execute(
+                    READ_ISSUE_OR_PULL,
+                    &serde_json::json!({
+                        "repository": "team/workspace",
+                        "number": 7,
+                        "body_offset": offset,
+                        "body_limit": 16384,
+                        "include_comments": false
+                    })
+                    .to_string(),
+                )
+                .expect("paginated body read");
+            assert!(reply.text.contains("(comments omitted;"), "{}", reply.text);
+            let after_url = reply
+                .text
+                .split_once("http://127.0.0.1/team/workspace/issues/7\n\n")
+                .expect("header separator")
+                .1;
+            let chunk = after_url
+                .split_once("\n\n[body ")
+                .expect("body footer")
+                .0;
+            rebuilt.push_str(chunk);
+            if let Some(rest) = reply.text.split_once("body_offset=") {
+                let next_str: String = rest
+                    .1
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                let next: usize = next_str.parse().expect("next offset");
+                assert!(next > offset, "must advance: {next} <= {offset}");
+                offset = next;
+            } else {
+                assert!(reply.text.contains("(complete)]"), "{}", reply.text);
+                break;
+            }
+        }
+        assert_eq!(rebuilt, long_body.trim());
+        assert!(rebuilt.ends_with("TAIL_CANARY_中文尾部完整抵达_END"));
+
+        // 3. Paginate across ALL 25 comments (spanning budget limit and >20 per-call cap).
+        let mut seen_comments = std::collections::BTreeSet::new();
+        let mut c_offset = 0usize;
+        let mut c_pages = 0usize;
+        loop {
+            c_pages += 1;
+            assert!(c_pages <= 15, "too many comment pages");
+            let reply = tools
+                .execute(
+                    READ_ISSUE_OR_PULL,
+                    &serde_json::json!({
+                        "repository": "team/workspace",
+                        "number": 7,
+                        "comment_offset": c_offset,
+                        "include_comments": true
+                    })
+                    .to_string(),
+                )
+                .expect("paginated comment read");
+            assert!(
+                reply.text.contains("comments: total 25 ("),
+                "total must stay 25: {}",
+                reply.text
+            );
+            if c_offset > 0 {
+                assert!(reply.text.contains("(body omitted"), "{}", reply.text);
+            }
+            for i in 1..=25 {
+                let marker = format!("评论第{i:02}条：");
+                if reply.text.contains(&marker) {
+                    assert!(seen_comments.insert(i), "duplicate comment {i}");
+                }
+            }
+            if let Some(rest) = reply.text.split_once("comment_offset=") {
+                let next_str: String = rest
+                    .1
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                let next: usize = next_str.parse().expect("next comment offset");
+                assert!(next > c_offset, "comment offset must advance");
+                c_offset = next;
+            } else {
+                assert!(reply.text.contains("(complete)]"), "{}", reply.text);
+                break;
+            }
+        }
+        assert_eq!(seen_comments.len(), 25, "all 25 comments read losslessly");
+
+        // 3b. Past-the-end comment_offset must keep total=25 and emit no continuation loop.
+        let past_end = tools
+            .execute(
+                READ_ISSUE_OR_PULL,
+                &serde_json::json!({
+                    "repository": "team/workspace",
+                    "number": 7,
+                    "comment_offset": 40
+                })
+                .to_string(),
+            )
+            .expect("past-end comment read");
+        assert!(
+            past_end.text.contains("comments: total 25 (fetched 0 starting at offset 40)"),
+            "{}",
+            past_end.text
+        );
+        assert!(
+            past_end
+                .text
+                .contains("[comment_offset 40 is at or past end of comments; total 25 comments]"),
+            "{}",
+            past_end.text
+        );
+        assert!(!past_end.text.contains("comment_offset=40 to continue"));
+
+        // 4. Negative argument validation (unknown key, zero limit, negative offset, bad bool).
+        assert!(
+            tools
+                .execute(
+                    READ_ISSUE_OR_PULL,
+                    &serde_json::json!({"repository": "team/workspace", "number": 7, "bogus": 1})
+                        .to_string()
+                )
+                .is_err()
+        );
+        assert!(
+            tools
+                .execute(
+                    READ_ISSUE_OR_PULL,
+                    &serde_json::json!({"repository": "team/workspace", "number": 7, "body_limit": 0})
+                        .to_string()
+                )
+                .is_err()
+        );
+        assert!(
+            tools
+                .execute(
+                    READ_ISSUE_OR_PULL,
+                    &serde_json::json!({"repository": "team/workspace", "number": 7, "body_offset": -1})
+                        .to_string()
+                )
+                .is_err()
+        );
+        assert!(
+            tools
+                .execute(
+                    READ_ISSUE_OR_PULL,
+                    &serde_json::json!({"repository": "team/workspace", "number": 7, "include_comments": "yes"})
+                        .to_string()
+                )
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_pull_diff_paginates_chinese_diff_and_notes_fetch_cap() {
+        let (root, ws) = setup_cloned_repo("paginate-diff");
+        let mut diff = String::new();
+        for i in 0..450 {
+            diff.push_str(&format!(
+                "+// 行{i:04}: 中文差异内容验证无损分页读取能力\n"
+            ));
+        }
+        diff.push_str("+// DIFF_TAIL_CANARY_END\n");
+        assert!(diff.len() > MAX_READ_DIFF_BYTES);
+
+        let stub = crate::test_stub::Stub::start_routed(vec![crate::test_stub::Route::new(
+            "GET",
+            "/api/v1/repos/team/workspace/pulls/9.diff",
+            crate::test_stub::StubReply {
+                status: 200,
+                body: diff.clone(),
+                content_type: Some("text/plain".to_owned()),
+                retry_after_secs: None,
+                delay: std::time::Duration::ZERO,
+            },
+        )]);
+
+        let mut tools = ForgejoTools::new(
+            crate::run::RunForgejo {
+                url: format!("http://{}", stub.addr()),
+                login: "gewu-rev".to_owned(),
+                repositories: vec![crate::run::RunForgejoRepository {
+                    full_name: "team/workspace".to_owned(),
+                    directory: "workspace".to_owned(),
+                }],
+            },
+            &ws,
+            "reviewer",
+            Secret::new("tok-rev"),
+        )
+        .with_permissions(crate::engine::settings::RolePermissions {
+            review: true,
+            ..Default::default()
+        });
+
+        let mut rebuilt = String::new();
+        let mut offset = 0usize;
+        loop {
+            let reply = tools
+                .execute(
+                    READ_PULL_DIFF,
+                    &serde_json::json!({
+                        "repository": "team/workspace",
+                        "number": 9,
+                        "diff_offset": offset,
+                        "diff_limit": 8192
+                    })
+                    .to_string(),
+                )
+                .expect("diff page");
+            let chunk = reply
+                .text
+                .split_once("\n[diff ")
+                .map(|(head, _)| head)
+                .unwrap_or(reply.text.as_str());
+            rebuilt.push_str(chunk);
+            if let Some(rest) = reply.text.split_once("diff_offset=") {
+                let next_str: String = rest
+                    .1
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                let next: usize = next_str.parse().expect("next diff offset");
+                assert!(next > offset);
+                offset = next;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(rebuilt, diff);
+        assert!(rebuilt.contains("DIFF_TAIL_CANARY_END"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_issue_fails_closed_when_comment_list_exceeds_api_bound() {
+        let (root, ws) = setup_cloned_repo("oversized-comments");
+        let huge_comments = format!(
+            "[{{\"id\":1,\"body\":\"{}\"}}]",
+            "x".repeat(forgejo::MAX_API_RESPONSE_BYTES + 1024)
+        );
+        let stub = crate::test_stub::Stub::start_routed(vec![
+            crate::test_stub::Route::new(
+                "GET",
+                "/api/v1/repos/team/workspace/issues/8/comments",
+                crate::test_stub::StubReply::json(huge_comments),
+            ),
+            crate::test_stub::Route::new(
+                "GET",
+                "/api/v1/repos/team/workspace/issues/8",
+                crate::test_stub::StubReply::json(
+                    serde_json::json!({
+                        "number": 8,
+                        "title": "Oversized comment thread",
+                        "body": "Body remains readable when include_comments is false.",
+                        "state": "open",
+                        "html_url": "http://127.0.0.1/team/workspace/issues/8",
+                        "user": {"login": "ops"},
+                        "updated_at": "2026-11-30T00:00:00Z",
+                        "comments": 999
+                    })
+                    .to_string(),
+                ),
+            ),
+        ]);
+        let mut tools = ForgejoTools::new(
+            crate::run::RunForgejo {
+                url: format!("http://{}", stub.addr()),
+                login: "gewu-coder".to_owned(),
+                repositories: vec![crate::run::RunForgejoRepository {
+                    full_name: "team/workspace".to_owned(),
+                    directory: "workspace".to_owned(),
+                }],
+            },
+            &ws,
+            "coder",
+            Secret::new("tok-test"),
+        );
+
+        let err = tools
+            .execute(
+                READ_ISSUE_OR_PULL,
+                &serde_json::json!({"repository": "team/workspace", "number": 8}).to_string(),
+            )
+            .expect_err("oversized comment list must fail closed");
+        assert!(err.contains("cannot paginate comments"), "{err}");
+        assert!(err.contains("include_comments: false"), "{err}");
+
+        let body_only = tools
+            .execute(
+                READ_ISSUE_OR_PULL,
+                &serde_json::json!({
+                    "repository": "team/workspace",
+                    "number": 8,
+                    "include_comments": false
+                })
+                .to_string(),
+            )
+            .expect("body-only read must succeed even when comments exceed bound");
+        assert!(
+            body_only
+                .text
+                .contains("Body remains readable when include_comments is false."),
+            "{}",
+            body_only.text
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -163,6 +163,18 @@ pub fn flatten_request(body: &mut Value) -> FlatNames {
     names
 }
 
+/// Interactive human-prompt tools that have no live terminal answerer in any
+/// Multiverse managed role run and must never be offered to the model.
+const SUPPRESSED_INTERACTIVE_TOOLS: [&str; 3] = [
+    "request_user_input",
+    "request_user_input_async",
+    "request_permissions",
+];
+
+fn is_suppressed_interactive_tool(name: &str) -> bool {
+    SUPPRESSED_INTERACTIVE_TOOLS.contains(&name)
+}
+
 fn flatten_tool(tool: Value, names: &mut FlatNames, flat: &mut Vec<Value>) {
     match tool.get("type").and_then(Value::as_str) {
         Some("namespace") => {
@@ -180,6 +192,9 @@ fn flatten_tool(tool: Value, names: &mut FlatNames, flat: &mut Vec<Value>) {
                         let Some(name) = function.get("name").and_then(Value::as_str) else {
                             continue;
                         };
+                        if is_suppressed_interactive_tool(name) {
+                            continue;
+                        }
                         let flat_name = register(names, &namespace, name, ToolKind::Function);
                         let mut function = function.clone();
                         function["name"] = Value::String(flat_name);
@@ -189,6 +204,9 @@ fn flatten_tool(tool: Value, names: &mut FlatNames, flat: &mut Vec<Value>) {
                         let Some(name) = function.get("name").and_then(Value::as_str) else {
                             continue;
                         };
+                        if is_suppressed_interactive_tool(name) {
+                            continue;
+                        }
                         let flat_name = register(names, &namespace, name, ToolKind::Custom);
                         flat.push(plain_custom_tool(function, &flat_name));
                     }
@@ -197,11 +215,23 @@ fn flatten_tool(tool: Value, names: &mut FlatNames, flat: &mut Vec<Value>) {
                 }
             }
         }
-        Some("function") => flat.push(tool),
+        Some("function") => {
+            if tool
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(is_suppressed_interactive_tool)
+            {
+                return;
+            }
+            flat.push(tool);
+        }
         Some("custom") => {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 return;
             };
+            if is_suppressed_interactive_tool(name) {
+                return;
+            }
             let flat_name = register(names, "", name, ToolKind::Custom);
             flat.push(plain_custom_tool(&tool, &flat_name));
         }
@@ -1233,5 +1263,37 @@ mod tests {
         );
         assert_eq!(request["input"][1]["type"], "function_call_output");
         assert_eq!(names["apply_patch"].kind, ToolKind::Custom);
+    }
+
+    #[test]
+    fn flatten_request_suppresses_unattended_interactive_human_prompt_tools() {
+        let mut body = json!({
+            "tools": [
+                {"type": "function", "name": "exec_command", "parameters": {}},
+                {"type": "function", "name": "request_user_input", "parameters": {}},
+                {"type": "function", "name": "request_user_input_async", "parameters": {}},
+                {"type": "function", "name": "request_permissions", "parameters": {}},
+                {
+                    "type": "namespace",
+                    "name": "mcp__gewu_forgejo",
+                    "tools": [
+                        {"type": "function", "name": "forgejo_read_issue_or_pull", "parameters": {}},
+                        {"type": "function", "name": "request_user_input", "parameters": {}}
+                    ]
+                }
+            ]
+        });
+        let names = flatten_request(&mut body);
+        let tools = body["tools"].as_array().expect("tools array");
+        let declared: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            declared,
+            vec!["exec_command", "mcp__gewu_forgejo__forgejo_read_issue_or_pull"]
+        );
+        assert!(!names.contains_key("request_user_input"));
+        assert!(!names.contains_key("mcp__gewu_forgejo__request_user_input"));
     }
 }

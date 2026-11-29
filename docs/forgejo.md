@@ -176,7 +176,7 @@ Otherwise the run declares `shell` alone.
 | Tool | Arguments | Authority |
 |---|---|---|
 | `forgejo_list_assigned_issues` | none | read the open issues assigned to the agent's account in its cloned repositories |
-| `forgejo_read_issue_or_pull` | `repository`, `number` | read one issue or pull request and its comments, bounded and with the cut declared |
+| `forgejo_read_issue_or_pull` | `repository`, `number`, optional `body_offset`, `body_limit`, `include_comments`, `comment_offset`, `comment_limit` | read one issue or pull request and its comments with bounded UTF-8-safe pagination (default 8 KiB body, max 16 KiB per call; 2 KiB per comment, up to 20 per call sliced locally under the 2 MiB API response safety bound) |
 | `forgejo_comment` | `repository`, `number`, `body` | one comment on an issue or pull request |
 | `forgejo_list_my_pull_requests` | none | read the agent's own open pull requests |
 | `forgejo_open_pull_request` | `repository`, `title`, `body` | open a request from the clone's checked-out branch |
