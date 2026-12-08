@@ -96,6 +96,10 @@ fn agent(number: usize, state: State) -> AgentView {
         active_program: None,
         next_program: None,
         codex_sandbox: None,
+        pending_steers: 0,
+        last_steer_summary: None,
+        last_steer_at: None,
+        mid_turn_steer_supported: false,
     };
     match state {
         State::Working => {
