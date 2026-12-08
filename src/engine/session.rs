@@ -636,6 +636,12 @@ impl SessionSpawner for FakeSpawner {
         };
         plan.write(&request.run_dir)
             .map_err(|error| format!("the session's plan cannot be written: {error}"))?;
+        if !request.role.is_empty() {
+            request
+                .role
+                .write(&request.run_dir)
+                .map_err(|error| format!("the session's role plan cannot be written: {error}"))?;
+        }
         if !request.repositories.is_empty() {
             let context = RunForgejo {
                 url: request.forgejo_url.clone(),

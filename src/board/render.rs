@@ -2356,6 +2356,88 @@ fn join_names(names: &[&str]) -> String {
     }
 }
 
+fn draw_steer_composer_footer(
+    composer: &super::SteerComposer,
+    buf: &mut Buffer,
+    inner: Rect,
+    row1_y: u16,
+    row2_y: u16,
+) {
+    let width = inner.width.saturating_sub(2) as usize;
+    if composer.confirm_wake {
+        let prompt = text_util::ellipsize(
+            &format!(
+                "{} is stopped — start it and queue this steer?",
+                composer.agent
+            ),
+            width,
+        );
+        let keys = text_util::ellipsize("y start and send   n edit   esc cancel", width);
+        text_util::put(buf, inner, inner.x + 1, row1_y, &prompt, theme::bold(theme::AMBER));
+        text_util::put(buf, inner, inner.x + 1, row2_y, &keys, theme::bold(theme::AMBER));
+        return;
+    }
+    let prefix = format!("steer {} [{}]> ", composer.agent, composer.mode.as_str());
+    let prefix_w = text_util::width(&prefix);
+    let field_w = width.saturating_sub(prefix_w);
+    text_util::put(
+        buf,
+        inner,
+        inner.x + 1,
+        row1_y,
+        &text_util::ellipsize(&prefix, width),
+        theme::bold(theme::ACCENT),
+    );
+    if field_w > 0 {
+        let chars: Vec<char> = composer.text.chars().collect();
+        let cursor = composer.cursor.min(chars.len());
+        let mut with_caret = String::new();
+        for (i, ch) in chars.iter().enumerate() {
+            if i == cursor {
+                with_caret.push('▏');
+            }
+            with_caret.push(*ch);
+        }
+        if cursor == chars.len() {
+            with_caret.push('▏');
+        }
+        let visible = if text_util::width(&with_caret) <= field_w {
+            with_caret
+        } else {
+            // Keep the tail around the caret visible on narrow viewports.
+            let mut acc = String::new();
+            let target = field_w.saturating_sub(1);
+            let mut used = 0usize;
+            for ch in with_caret.chars().rev() {
+                let cw = text_util::width(&ch.to_string());
+                if used + cw > target {
+                    break;
+                }
+                used += cw;
+                acc.push(ch);
+            }
+            let tail: String = acc.chars().rev().collect();
+            format!("…{tail}")
+        };
+        text_util::put(
+            buf,
+            inner,
+            inner.x + 1 + prefix_w as u16,
+            row1_y,
+            &visible,
+            theme::fg(theme::FG),
+        );
+    }
+    let hints = text_util::ellipsize(
+        &format!(
+            "⏎ send   tab mode ({})   ctrl-u clear   esc cancel",
+            composer.mode.next_cycle().as_str()
+        ),
+        width,
+    );
+    text_util::put(buf, inner, inner.x + 1, row2_y, &hints, theme::fg(theme::MUTED));
+}
+
 fn draw_home_footer(board: &mut Board, buf: &mut Buffer, inner: Rect) {
     // Exactly the rows `footer_rows_for` reserved; drawing never writes below
     // this, and every line the footer draws has a reserved row (review-2).
@@ -2413,12 +2495,18 @@ fn draw_home_footer(board: &mut Board, buf: &mut Buffer, inner: Rect) {
         draw_notice(board, buf, inner, width, inner.bottom().saturating_sub(1));
         return;
     }
+    if let Some(composer) = board.steer_composer.clone() {
+        let width = inner.width.saturating_sub(2) as usize;
+        draw_steer_composer_footer(&composer, buf, inner, footer_top, footer_top + 1);
+        draw_notice(board, buf, inner, width, inner.bottom().saturating_sub(1));
+        return;
+    }
     text_util::put(
         buf,
         inner,
         inner.x + 1,
         footer_top,
-        "←→ pick   ⏎ open   s start/stop   + add   − remove",
+        "←→ pick   ⏎ open   s start/stop   g steer   + add   − remove",
         theme::fg(theme::MUTED),
     );
     let second = if board.is_attached() {
@@ -3437,8 +3525,10 @@ fn draw_agent(board: &mut Board, buf: &mut Buffer, area: Rect) {
             &keys,
             theme::bold(theme::AMBER),
         );
+    } else if let Some(composer) = board.steer_composer.clone() {
+        draw_steer_composer_footer(&composer, buf, inner, actions_y.saturating_sub(1), actions_y);
     } else {
-        let line1 = "s start/stop  e instruction  p program  m model";
+        let line1 = "s start/stop  g steer  e instruction  p program  m model";
         // Only a Codex agent has the sandbox toggle, so only that screen promises
         // the key. The Agent warning names the same key and now works here too.
         let line2 = if agent.program == "codex" {
@@ -4338,10 +4428,10 @@ fn draw_help(board: &mut Board, buf: &mut Buffer, area: Rect) {
     let content_bottom = inner.bottom().saturating_sub(1 + notice_rows);
     let content_h = content_bottom.saturating_sub(content_top);
     let lines = [
-        ("board", "←→ pick   ⏎ open   s start/stop"),
+        ("board", "←→ pick   ⏎ open   s start/stop   g steer"),
         ("", "+ add     − remove   f Forgejo"),
         ("", "m model   ? help   q quit"),
-        ("agent", "s start/stop   e instruction   l log"),
+        ("agent", "s start/stop   g steer   e instruction   l log"),
         ("", "t transcript   j raw   d remove"),
         ("", "p program   m model   esc back"),
         ("program", "↑↓ program   ←→ connection   ⏎ use   i install"),

@@ -73,6 +73,16 @@ pub struct Handoff {
     pub label: String,
 }
 
+/// Active inline footer composer for operator steering (`g` on Home or Agent screen).
+#[derive(Debug, Clone)]
+pub(super) struct SteerComposer {
+    pub agent: String,
+    pub mode: crate::steer::SteerMode,
+    pub text: String,
+    pub cursor: usize,
+    pub confirm_wake: bool,
+}
+
 /// The board and everything it is showing.
 pub struct Board {
     engine: Box<dyn EngineApi>,
@@ -120,6 +130,7 @@ pub struct Board {
     /// The Codex dangerous-sandbox explanation was shown; a second `f` is opt-in.
     codex_optin_confirmed: bool,
     confirm_remove: Option<String>,
+    pub(super) steer_composer: Option<SteerComposer>,
     confirm_quit: bool,
     attached: bool,
     confirm_stop_daemon: bool,
@@ -187,6 +198,7 @@ impl Board {
             program_unknown: None,
             codex_optin_confirmed: false,
             confirm_remove: None,
+            steer_composer: None,
             confirm_quit: false,
             attached,
             confirm_stop_daemon: false,
@@ -294,13 +306,18 @@ impl Board {
         self.notice_ticks = 8;
     }
 
-    fn send(&mut self, command: Command) {
+    fn send(&mut self, command: Command) -> bool {
         let result = self.engine.send(command.clone());
         self.sent.push(command);
-        if let Err(message) = result {
-            self.set_notice(message);
-        }
+        let ok = match result {
+            Ok(()) => true,
+            Err(message) => {
+                self.set_notice(message);
+                false
+            }
+        };
         self.read_view();
+        ok
     }
 
     fn set_model_from_view(&mut self) {
@@ -508,6 +525,24 @@ impl Board {
     /// field being edited, and saves from the form otherwise).
     pub fn on_paste(&mut self, text: &str) {
         if text.is_empty() {
+            return;
+        }
+        if let Some(composer) = self.steer_composer.as_mut() {
+            if !composer.confirm_wake {
+                let normalized = text.replace("\r\n", " ").replace(['\n', '\r'], " ");
+                let cleaned: String = normalized
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect();
+                for ch in cleaned.chars() {
+                    if composer.text.len() + ch.len_utf8() > crate::steer::MAX_STEER_BYTES {
+                        break;
+                    }
+                    insert_char(&mut composer.text, composer.cursor, ch);
+                    composer.cursor += 1;
+                }
+                self.set_notice("pasted into steer message");
+            }
             return;
         }
         if self.screen != Screen::Model {
@@ -881,7 +916,141 @@ impl Board {
         }
     }
 
+    fn open_steer_composer(&mut self, agent: String) {
+        self.confirm_remove = None;
+        self.confirm_quit = false;
+        self.confirm_stop_daemon = false;
+        self.steer_composer = Some(SteerComposer {
+            agent,
+            mode: crate::steer::SteerMode::Steer,
+            text: String::new(),
+            cursor: 0,
+            confirm_wake: false,
+        });
+    }
+
+    fn keys_steer_composer(&mut self, key: KeyEvent) {
+        let Some(mut composer) = self.steer_composer.take() else {
+            return;
+        };
+        if composer.confirm_wake {
+            match plain(key) {
+                Some('y') | Some('Y') => {
+                    if !self.send(Command::Steer {
+                        name: composer.agent.clone(),
+                        message: composer.text.clone(),
+                        mode: composer.mode,
+                        wake: true,
+                    }) {
+                        composer.confirm_wake = false;
+                        self.steer_composer = Some(composer);
+                    }
+                    return;
+                }
+                Some('n') | Some('N') => {
+                    composer.confirm_wake = false;
+                    self.steer_composer = Some(composer);
+                    return;
+                }
+                _ if key.code == KeyCode::Esc => {
+                    return;
+                }
+                _ => {
+                    self.steer_composer = Some(composer);
+                    return;
+                }
+            }
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('u')) {
+            composer.text.clear();
+            composer.cursor = 0;
+            self.steer_composer = Some(composer);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                // Close composer cleanly without sending.
+            }
+            KeyCode::Tab => {
+                composer.mode = composer.mode.next_cycle();
+                self.steer_composer = Some(composer);
+            }
+            KeyCode::BackTab => {
+                composer.mode = composer.mode.next_cycle().next_cycle();
+                self.steer_composer = Some(composer);
+            }
+            KeyCode::Left => {
+                composer.cursor = composer.cursor.saturating_sub(1);
+                self.steer_composer = Some(composer);
+            }
+            KeyCode::Right => {
+                let len = composer.text.chars().count();
+                composer.cursor = (composer.cursor + 1).min(len);
+                self.steer_composer = Some(composer);
+            }
+            KeyCode::Home => {
+                composer.cursor = 0;
+                self.steer_composer = Some(composer);
+            }
+            KeyCode::End => {
+                composer.cursor = composer.text.chars().count();
+                self.steer_composer = Some(composer);
+            }
+            KeyCode::Backspace => {
+                if composer.cursor > 0 {
+                    composer.cursor -= 1;
+                    remove_char(&mut composer.text, composer.cursor);
+                }
+                self.steer_composer = Some(composer);
+            }
+            KeyCode::Delete => {
+                remove_char(&mut composer.text, composer.cursor);
+                self.steer_composer = Some(composer);
+            }
+            KeyCode::Enter => {
+                if composer.text.trim().is_empty() {
+                    self.set_notice("type a steer message first, or esc to cancel");
+                    self.steer_composer = Some(composer);
+                    return;
+                }
+                let is_stopped = self
+                    .view
+                    .agents
+                    .iter()
+                    .find(|a| a.name == composer.agent)
+                    .is_some_and(|a| a.desired == Desired::Stopped);
+                if is_stopped {
+                    composer.confirm_wake = true;
+                    self.steer_composer = Some(composer);
+                    return;
+                }
+                if !self.send(Command::Steer {
+                    name: composer.agent.clone(),
+                    message: composer.text.clone(),
+                    mode: composer.mode,
+                    wake: false,
+                }) {
+                    self.steer_composer = Some(composer);
+                }
+            }
+            _ => {
+                if let Some(ch) = plain(key)
+                    && !ch.is_control()
+                    && composer.text.len() + ch.len_utf8() <= crate::steer::MAX_STEER_BYTES
+                {
+                    insert_char(&mut composer.text, composer.cursor, ch);
+                    composer.cursor += 1;
+                }
+                self.steer_composer = Some(composer);
+            }
+        }
+    }
+
     fn keys_home(&mut self, key: KeyEvent) {
+        if self.steer_composer.is_some() {
+            self.keys_steer_composer(key);
+            return;
+        }
         if let Some(name) = self.confirm_remove.clone() {
             match plain(key) {
                 Some('y') => {
@@ -980,6 +1149,26 @@ impl Board {
                         self.set_notice("pick an agent, then s");
                     }
                 }
+                Some('g') => {
+                    if let Some(agent) = self.selected_agent() {
+                        let name = agent.name.clone();
+                        self.open_steer_composer(name);
+                    } else {
+                        self.set_notice("pick an agent, then g");
+                    }
+                }
+                Some('G') => {
+                    if let Some(agent) = self.selected_agent() {
+                        if agent.pending_steers > 0 {
+                            let name = agent.name.clone();
+                            self.send(Command::ClearSteers { name });
+                        } else {
+                            self.set_notice("no queued steers to clear");
+                        }
+                    } else {
+                        self.set_notice("pick an agent, then G");
+                    }
+                }
                 Some('+') => {
                     if count >= 20 {
                         self.set_notice("20 agents is the most");
@@ -1015,6 +1204,10 @@ impl Board {
     }
 
     fn keys_agent(&mut self, key: KeyEvent) {
+        if self.steer_composer.is_some() {
+            self.keys_steer_composer(key);
+            return;
+        }
         if let Some(name) = self.confirm_remove.clone() {
             match plain(key) {
                 Some('y') => {
@@ -1034,6 +1227,25 @@ impl Board {
                 Some('s') => {
                     let name = self.agent_name.clone();
                     self.toggle_named(&name);
+                }
+                Some('g') => {
+                    let name = self.agent_name.clone();
+                    self.open_steer_composer(name);
+                }
+                Some('G') => {
+                    let pending = self
+                        .view
+                        .agents
+                        .iter()
+                        .find(|a| a.name == self.agent_name)
+                        .map(|a| a.pending_steers)
+                        .unwrap_or(0);
+                    if pending > 0 {
+                        let name = self.agent_name.clone();
+                        self.send(Command::ClearSteers { name });
+                    } else {
+                        self.set_notice("no queued steers to clear");
+                    }
                 }
                 Some('f') => self.codex_sandbox_step(),
                 Some('i') => {
@@ -1754,5 +1966,130 @@ mod tests {
         board.take_sent_commands();
         // AcknowledgeTerms was sent and accepted; terms were not a refusal.
         assert!(board.view().terms_acknowledged);
+    }
+
+    #[test]
+    fn steer_composer_cycles_modes_and_requires_confirmation_for_stopped_agent() {
+        let mut engine = FakeEngine::new();
+        acked(&mut engine);
+        engine
+            .send(Command::SetEndpoint {
+                url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
+                model: "m".to_owned(),
+                key: Some("k".to_owned()),
+            })
+            .unwrap();
+        engine.send(Command::CreateAgents { count: 1 }).unwrap();
+        let mut board = Board::new(engine);
+        board.screen = Screen::Home;
+        // Agent starts stopped. Press `g`, type message, Tab to redirect, Enter.
+        press(&mut board, KeyCode::Char('g'));
+        assert!(board.steer_composer.is_some());
+        for ch in "focus on bug 9".chars() {
+            press(&mut board, KeyCode::Char(ch));
+        }
+        press(&mut board, KeyCode::Tab);
+        assert_eq!(
+            board.steer_composer.as_ref().unwrap().mode,
+            crate::steer::SteerMode::Queue
+        );
+        press(&mut board, KeyCode::Tab);
+        assert_eq!(
+            board.steer_composer.as_ref().unwrap().mode,
+            crate::steer::SteerMode::Redirect
+        );
+        // Enter on stopped agent must ask for explicit wake confirmation (never auto-wake).
+        press(&mut board, KeyCode::Enter);
+        assert!(board.steer_composer.as_ref().unwrap().confirm_wake);
+        assert!(board.sent_commands().is_empty());
+        // Pressing `n` returns to editing without sending.
+        press(&mut board, KeyCode::Char('n'));
+        assert!(!board.steer_composer.as_ref().unwrap().confirm_wake);
+        assert!(board.sent_commands().is_empty());
+        // Confirming with `Enter` then `y` wakes and steers!
+        press(&mut board, KeyCode::Enter);
+        press(&mut board, KeyCode::Char('y'));
+        assert!(board.steer_composer.is_none());
+        assert_eq!(
+            board.sent_commands(),
+            [Command::Steer {
+                name: "agent-1".to_owned(),
+                message: "focus on bug 9".to_owned(),
+                mode: crate::steer::SteerMode::Redirect,
+                wake: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn steer_composer_editing_paste_ctrl_u_running_submit_and_error_restore() {
+        let mut engine = FakeEngine::new();
+        acked(&mut engine);
+        engine
+            .send(Command::SetEndpoint {
+                url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
+                model: "m".to_owned(),
+                key: Some("k".to_owned()),
+            })
+            .unwrap();
+        engine.send(Command::CreateAgents { count: 1 }).unwrap();
+        engine
+            .send(Command::Start {
+                name: "agent-1".to_owned(),
+            })
+            .unwrap();
+        let mut board = Board::new(engine);
+        board.screen = Screen::Home;
+        press(&mut board, KeyCode::Char('g'));
+        assert!(board.steer_composer.is_some());
+
+        // Paste with newlines normalizes cleanly, Ctrl-U clears, Backspace/Delete edit at cursor.
+        board.on_paste("line one\nline two");
+        assert_eq!(
+            board.steer_composer.as_ref().unwrap().text,
+            "line one line two"
+        );
+        board.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(board.steer_composer.as_ref().unwrap().text.is_empty());
+
+        for ch in "abxcd".chars() {
+            press(&mut board, KeyCode::Char(ch));
+        }
+        press(&mut board, KeyCode::Left);
+        press(&mut board, KeyCode::Left);
+        press(&mut board, KeyCode::Backspace);
+        press(&mut board, KeyCode::Delete);
+        assert_eq!(board.steer_composer.as_ref().unwrap().text, "abd");
+
+        // Running role submits immediately on Enter with wake=false and closes composer on Ok.
+        press(&mut board, KeyCode::Enter);
+        assert!(board.steer_composer.is_none());
+        assert_eq!(
+            board.sent_commands(),
+            [Command::Steer {
+                name: "agent-1".to_owned(),
+                message: "abd".to_owned(),
+                mode: crate::steer::SteerMode::Steer,
+                wake: false,
+            }]
+        );
+
+        // If the role stops concurrently before Enter submits, engine refuses wake=false
+        // and the composer is restored with the typed text intact (never lost).
+        press(&mut board, KeyCode::Char('g'));
+        board.on_paste("important directive");
+        board
+            .engine
+            .send(Command::Stop {
+                name: "agent-1".to_owned(),
+            })
+            .unwrap();
+        press(&mut board, KeyCode::Enter);
+        let restored = board
+            .steer_composer
+            .as_ref()
+            .expect("composer must stay open on refused send");
+        assert_eq!(restored.text, "important directive");
+        assert!(!restored.confirm_wake);
     }
 }

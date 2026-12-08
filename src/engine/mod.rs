@@ -104,7 +104,7 @@ pub const TERMS_VERSION: u32 = 2;
 ///
 /// It stays inside what the product can observe and does not promise perfect shell
 /// interpretation or unconditional containment of detached processes.
-pub const WHATS_NEW: &str = "role-defined teams with tiered Forgejo permissions, UTF-8-safe paginated Forgejo reads, non-interactive HarnessRuntime guards (dsh fresh default), local webhook wakes, and TUI auto-attach — existing v0.1.x configs keep builtin/periodic/least-privilege unchanged";
+pub const WHATS_NEW: &str = "unified mid-run steering (g in TUI, --control --steer with steer/queue/redirect modes), upgraded pinned harnesses (Pi 1.8.0, Codex 0.174.0, OpenCode 2.4.5, DSH 0.2.2-rc.5), role-defined teams, UTF-8-safe paginated Forgejo reads, and local webhook wakes — existing v0.1.x/v0.2.x configs stay compatible";
 
 /// The terms the first-run screen shows, one short item each. They are the product's
 /// fixed words, in the first-time reader's language.
@@ -590,6 +590,7 @@ struct RunningState {
     /// The last failure to persist the first-ending fact, if any. It is retried on
     /// the next deadline tick; the run is not signalled until the fact is durable.
     first_ending_error: Option<String>,
+    planned_steers: Vec<crate::steer::PlannedSteer>,
 }
 
 /// The facts `poll_agent` hands from the running state to the settle boundary.
@@ -681,6 +682,10 @@ struct AgentRuntime {
     /// Why the chosen program cannot start, with the exact action, kept after the
     /// status line fades. It is the Agent screen's persistent prerequisite line.
     program_hint: Option<String>,
+    /// Single-line redacted summary of the newest operator steer applied/queued.
+    last_steer_summary: Option<String>,
+    /// Timestamp of the newest operator steer.
+    last_steer_at: Option<SystemTime>,
 }
 
 /// The bundled Forgejo's engine state.
@@ -1147,6 +1152,8 @@ impl AgentRuntime {
             removal_pending: false,
             removal_retry_at: None,
             program_hint: None,
+            last_steer_summary: None,
+            last_steer_at: None,
         }
     }
 
@@ -1858,11 +1865,23 @@ impl Inner {
             if let Some(run_id) = run_id_in(&run_dir) {
                 crate::confinement::remove_run_temp(pid, run_id);
             }
-            self.agents[index].running = None;
+            let planned_steers = self.agents[index]
+                .running
+                .take()
+                .map(|r| r.planned_steers)
+                .unwrap_or_default();
             self.agents[index].starting = false;
             self.agents[index].activity_refresh_at = None;
             let state_root = self.options.layout.state_root().to_path_buf();
             let agent_name = self.agents[index].name.clone();
+            if matches!(
+                end,
+                SessionEnd::Failed { .. } | SessionEnd::Stopped { .. } | SessionEnd::TimedOut
+            ) && let Err(msg) =
+                restore_unapplied_steers(&state_root, &agent_name, &run_dir, &planned_steers)
+            {
+                self.note(msg);
+            }
             let (wake_mode, wake_interval_secs) = self.role_wake_schedule(&agent_name);
             let agent = &mut self.agents[index];
             finish_session(
@@ -2201,10 +2220,17 @@ impl Inner {
             .mcp_config()
             .is_file()
             .then(|| paths.mcp_config().to_path_buf());
+        let drained_steers =
+            crate::steer::drain_pending(self.options.layout.state_root(), &agent_name)
+                .unwrap_or_default();
         let pending_reason = self.agents[index].pending_wake_reason.take();
         let wake_reason = pending_reason.or_else(|| {
-            (role_context.mode != settings::ContextMode::None)
-                .then(|| "scheduled check".to_owned())
+            if !drained_steers.is_empty() {
+                Some("operator steer".to_owned())
+            } else {
+                (role_context.mode != settings::ContextMode::None)
+                    .then(|| "scheduled check".to_owned())
+            }
         });
         let role = crate::run::RoleRunPlan {
             wake_reason: wake_reason.unwrap_or_default(),
@@ -2215,6 +2241,7 @@ impl Inner {
             mcp_config: role_mcp,
             runtime_socket: None,
             runtime_cookie: None,
+            steers: drained_steers,
         };
         let agent = &self.agents[index];
         self.sequence = self.sequence.saturating_add(1);
@@ -2695,6 +2722,48 @@ fn temporary_model_cause(cause: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Restore any planned steers for `run_dir` that were never recorded as
+/// `Record::OperatorSteer` in `transcript.jsonl`, so a run cancelled during
+/// spawn or failing before prompt assembly never silently drops operator steers.
+fn restore_unapplied_steers(
+    state_root: &Path,
+    agent: &str,
+    run_dir: &Path,
+    planned: &[crate::steer::PlannedSteer],
+) -> Result<usize, String> {
+    let from_disk;
+    let candidates: &[crate::steer::PlannedSteer] = if !planned.is_empty() {
+        planned
+    } else {
+        from_disk = crate::run::RoleRunPlan::read(run_dir)
+            .ok()
+            .map(|p| p.steers)
+            .unwrap_or_default();
+        &from_disk
+    };
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let mut applied_ids = std::collections::HashSet::new();
+    if let Ok(transcript) = crate::transcript::read(run_dir) {
+        for record in transcript.records {
+            if let crate::transcript::Record::OperatorSteer { steer_id, .. } = record {
+                applied_ids.insert(steer_id);
+            }
+        }
+    }
+    let unapplied: Vec<crate::steer::PlannedSteer> = candidates
+        .iter()
+        .filter(|s| !applied_ids.contains(&s.id))
+        .cloned()
+        .collect();
+    if unapplied.is_empty() {
+        return Ok(0);
+    }
+    crate::steer::restore_pending(state_root, agent, &unapplied)
+        .map_err(|e| format!("cannot restore unapplied steer(s) for `{agent}`: {e}"))
+}
+
 fn finish_session(
     agent: &mut AgentRuntime,
     end: SessionEnd,
@@ -2765,7 +2834,9 @@ fn finish_session(
     }
     agent.last_result = result;
     let wake_pending = std::mem::take(&mut agent.wake_pending);
-    if agent.desired == Desired::Stopped || matches!(end, SessionEnd::Stopped { .. }) {
+    if agent.desired == Desired::Stopped
+        || (matches!(end, SessionEnd::Stopped { .. }) && !wake_pending)
+    {
         agent.session = SessionState::Idle;
         agent.next_at = None;
         agent.waiting_for_event = false;
@@ -2816,6 +2887,410 @@ fn finish_session(
         next_at: SystemTime::now() + delay,
         last: end,
     };
+}
+
+impl Engine {
+    /// Apply an operator steering directive (`steer`, `queue`, or `redirect`) to
+    /// one configured role.
+    ///
+    /// Enforces the strict stopped-role rule: when `desired == Desired::Stopped`
+    /// and `wake == false`, refuses without mutating state or waking the role.
+    pub fn steer_agent(
+        &mut self,
+        name: &str,
+        raw_message: &str,
+        mode: crate::steer::SteerMode,
+        source: crate::steer::SteerSource,
+        wake: bool,
+    ) -> Result<crate::steer::SteerResult, String> {
+        let normalized = crate::steer::validate_and_normalize_text(raw_message)?;
+
+        let (state_root, redactor, active_run_id, in_flight, is_native, grace) = {
+            let mut inner = lock_inner(&self.inner);
+            let Some(index) = inner.agent_index(name) else {
+                return Err(format!("there is no agent named `{name}`"));
+            };
+            if removal_marked(&inner.options.layout, name)
+                || removal_requested(&inner.options.layout, name)
+            {
+                return Err(format!("agent `{name}` is queued for removal and cannot be steered"));
+            }
+            let state_root = inner.options.layout.state_root().to_path_buf();
+            let redactor = credentials::model_key(&inner.credentials, name)
+                .ok()
+                .map(|k| k.with_extra_redactions(credentials::all_secret_values(&inner.credentials)))
+                .unwrap_or_else(|| {
+                    Secret::new(String::new())
+                        .with_extra_redactions(credentials::all_secret_values(&inner.credentials))
+                });
+            let desired = inner.agents[index].desired;
+            let active_run_id = inner.agents[index]
+                .running
+                .as_ref()
+                .and_then(|r| r.run_dir.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+            let in_flight = inner.agents[index].running.is_some() || inner.agents[index].starting;
+            let is_native = inner
+                .settings
+                .agent(name)
+                .is_some_and(|saved| saved.harness().is_native());
+            let grace = inner.options.stop_grace;
+
+            if desired == Desired::Stopped {
+                if !wake {
+                    return Err(format!(
+                        "agent `{name}` is stopped; start it first or pass `--wake` to wake and steer it"
+                    ));
+                }
+                let leftover_targets = inner.agents[index].leftover_targets.clone();
+                if !leftover_targets.is_empty() {
+                    return Err(format!(
+                        "agent `{name}` has unfinished cleanup; start it explicitly first to retry cleanup"
+                    ));
+                }
+                let sandbox_block = inner.codex_sandbox_block(&inner.agents[index]);
+                if let Some(reason) = inner
+                    .program_block(&inner.agents[index])
+                    .or_else(|| sandbox_block.map(|detail| codex_sandbox_action(&detail)))
+                {
+                    return Err(format!("agent `{name}` cannot start: {reason}"));
+                }
+                if inner.agents[index].instruction_chars == 0 {
+                    return Err(format!(
+                        "agent `{name}` cannot start because its instruction is empty"
+                    ));
+                }
+                let planned = crate::steer::build_planned_steer(
+                    &normalized,
+                    mode,
+                    source,
+                    false,
+                    Some(&redactor),
+                )?;
+                let priority_front = matches!(mode, crate::steer::SteerMode::Redirect);
+                let pending_count =
+                    crate::steer::enqueue(&state_root, name, &planned, priority_front)?;
+                inner.agents[index].program_hint = None;
+                inner.set_desired(index, Desired::Started)?;
+                let agent = &mut inner.agents[index];
+                if !(agent.running.is_some() || agent.starting) {
+                    agent.sessions_since_start = 0;
+                    agent.session_number = 0;
+                    agent.session = SessionState::Idle;
+                    agent.wake_pending = false;
+                } else {
+                    agent.wake_pending = true;
+                }
+                agent.quick_failures = 0;
+                agent.next_at = None;
+                agent.waiting_for_event = false;
+                agent.event_debounce_at = None;
+                agent.pending_wake_reason = Some("steer-wake".to_owned());
+                agent.last_steer_summary = Some(crate::steer::summarize(&planned.text, 120));
+                agent.last_steer_at = Some(SystemTime::now());
+                inner.note(format!("woke {name} with steer"));
+                return Ok(crate::steer::SteerResult {
+                    agent: name.to_owned(),
+                    steer_id: planned.id,
+                    mode,
+                    delivery: crate::steer::SteerDelivery::WokeAndQueued,
+                    run_id: None,
+                    pending_count,
+                    note: None,
+                });
+            }
+
+            (state_root, redactor, active_run_id, in_flight, is_native, grace)
+        };
+
+        let now = self.clock.now();
+        match mode {
+            crate::steer::SteerMode::Steer => {
+                let planned = crate::steer::build_planned_steer(
+                    &normalized,
+                    mode,
+                    source,
+                    false,
+                    Some(&redactor),
+                )?;
+                let mut fallback_note: Option<String> = None;
+                if let Some(run_id) = active_run_id.as_deref() {
+                    let socket_info = self
+                        .harness_pool
+                        .lock()
+                        .ok()
+                        .and_then(|mut pool| pool.role_socket(name));
+                    if let Some((socket, cookie)) = socket_info {
+                        match crate::harness_runtime::steer_on_runtime(
+                            &socket,
+                            &cookie,
+                            run_id,
+                            &planned.id,
+                            mode,
+                            source,
+                            &planned.text,
+                        ) {
+                            Ok(delivery) => {
+                                let mut inner = lock_inner(&self.inner);
+                                if let Some(index) = inner.agent_index(name) {
+                                    inner.agents[index].last_steer_summary =
+                                        Some(crate::steer::summarize(&planned.text, 120));
+                                    inner.agents[index].last_steer_at = Some(SystemTime::now());
+                                }
+                                inner.note(format!("steered {name} mid-turn"));
+                                let pending_count = crate::steer::pending_count(&state_root, name);
+                                return Ok(crate::steer::SteerResult {
+                                    agent: name.to_owned(),
+                                    steer_id: planned.id,
+                                    mode,
+                                    delivery,
+                                    run_id: Some(run_id.to_owned()),
+                                    pending_count,
+                                    note: None,
+                                });
+                            }
+                            Err(reason) => {
+                                fallback_note = Some(format!(
+                                    "mid-turn steer unavailable ({reason}); queued for next run"
+                                ));
+                            }
+                        }
+                    } else if !is_native {
+                        fallback_note = Some(
+                            "built-in engine does not support mid-turn steer; queued for next run"
+                                .to_owned(),
+                        );
+                    } else {
+                        fallback_note = Some(
+                            "resident runtime unavailable for mid-turn steer; queued for next run"
+                                .to_owned(),
+                        );
+                    }
+                }
+                let pending_count = crate::steer::enqueue(&state_root, name, &planned, false)?;
+                let mut inner = lock_inner(&self.inner);
+                if let Some(index) = inner.agent_index(name) {
+                    let agent = &mut inner.agents[index];
+                    agent.last_steer_summary = Some(crate::steer::summarize(&planned.text, 120));
+                    agent.last_steer_at = Some(SystemTime::now());
+                    if agent.running.is_some() || agent.starting {
+                        agent.wake_pending = true;
+                        agent.pending_wake_reason = Some("operator steer".to_owned());
+                    } else {
+                        agent.waiting_for_event = false;
+                        agent.event_debounce_at = None;
+                        agent.next_at = Some(now);
+                        agent.pending_wake_reason = Some("operator steer".to_owned());
+                    }
+                }
+                inner.note(format!("queued steer for {name} (next run)"));
+                Ok(crate::steer::SteerResult {
+                    agent: name.to_owned(),
+                    steer_id: planned.id,
+                    mode,
+                    delivery: crate::steer::SteerDelivery::QueuedNextRun,
+                    run_id: None,
+                    pending_count,
+                    note: fallback_note,
+                })
+            }
+            crate::steer::SteerMode::Queue => {
+                let planned = crate::steer::build_planned_steer(
+                    &normalized,
+                    mode,
+                    source,
+                    false,
+                    Some(&redactor),
+                )?;
+                let pending_count = crate::steer::enqueue(&state_root, name, &planned, false)?;
+                let mut inner = lock_inner(&self.inner);
+                if let Some(index) = inner.agent_index(name) {
+                    let agent = &mut inner.agents[index];
+                    agent.last_steer_summary = Some(crate::steer::summarize(&planned.text, 120));
+                    agent.last_steer_at = Some(SystemTime::now());
+                    if agent.running.is_some() || agent.starting {
+                        agent.wake_pending = true;
+                        agent.pending_wake_reason = Some("operator steer".to_owned());
+                    } else {
+                        agent.waiting_for_event = false;
+                        agent.event_debounce_at = None;
+                        agent.next_at = Some(now);
+                        agent.pending_wake_reason = Some("operator steer".to_owned());
+                    }
+                }
+                inner.note(format!("queued steer for {name}"));
+                Ok(crate::steer::SteerResult {
+                    agent: name.to_owned(),
+                    steer_id: planned.id,
+                    mode,
+                    delivery: crate::steer::SteerDelivery::QueuedNextRun,
+                    run_id: None,
+                    pending_count,
+                    note: None,
+                })
+            }
+            crate::steer::SteerMode::Redirect => {
+                let planned = crate::steer::build_planned_steer(
+                    &normalized,
+                    mode,
+                    source,
+                    in_flight,
+                    Some(&redactor),
+                )?;
+                let pending_count = crate::steer::enqueue(&state_root, name, &planned, true)?;
+                if let Some(run_id) = active_run_id.as_deref() {
+                    {
+                        let mut inner = lock_inner(&self.inner);
+                        if let Some(index) = inner.agent_index(name) {
+                            let agent = &mut inner.agents[index];
+                            agent.wake_pending = true;
+                            agent.waiting_for_event = false;
+                            agent.event_debounce_at = None;
+                            agent.next_at = None;
+                            agent.pending_wake_reason = Some("operator redirect".to_owned());
+                            agent.last_steer_summary =
+                                Some(crate::steer::summarize(&planned.text, 120));
+                            agent.last_steer_at = Some(SystemTime::now());
+                        }
+                    }
+                    let socket_info = self
+                        .harness_pool
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .role_socket(name);
+                    let had_native_runtime = socket_info.is_some();
+                    let interrupted_cleanly = if let Some((socket, cookie)) = socket_info {
+                        crate::harness_runtime::interrupt_on_runtime(&socket, &cookie, run_id)
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    if interrupted_cleanly {
+                        let mut inner = lock_inner(&self.inner);
+                        inner.note(format!("redirected {name} (workspace preserved)"));
+                        return Ok(crate::steer::SteerResult {
+                            agent: name.to_owned(),
+                            steer_id: planned.id,
+                            mode,
+                            delivery: crate::steer::SteerDelivery::Redirected,
+                            run_id: Some(run_id.to_owned()),
+                            pending_count,
+                            note: Some(
+                                "interrupted active run cleanly; launching redirected run with workspace edits preserved"
+                                    .to_owned(),
+                            ),
+                        });
+                    }
+                    // Clean mid-turn interrupt was unavailable or rejected: recycle the
+                    // resident role runtime (if any) BEFORE stopping the run-agent so the
+                    // old harness turn cannot continue editing the workspace or wedge the
+                    // next Execute with "already executing a turn".
+                    if had_native_runtime {
+                        let mut pool = self.harness_pool.lock().unwrap_or_else(|e| e.into_inner());
+                        pool.stop_role(name);
+                    }
+                    let mut inner = lock_inner(&self.inner);
+                    if let Some(index) = inner.agent_index(name) {
+                        stop_agent(&mut inner.agents[index], grace)?;
+                        let agent = &mut inner.agents[index];
+                        agent.desired = Desired::Started;
+                        agent.session = SessionState::Idle;
+                        agent.wake_pending = false;
+                        agent.waiting_for_event = false;
+                        agent.event_debounce_at = None;
+                        agent.next_at = Some(now);
+                        agent.pending_wake_reason = Some("operator redirect".to_owned());
+                    }
+                    inner.note(format!("redirected {name} (workspace preserved)"));
+                    let fallback_note = if had_native_runtime {
+                        "recycled resident runtime and stopped active run; launching redirected run with workspace edits preserved"
+                    } else {
+                        "stopped active run; launching redirected run with workspace edits preserved"
+                    };
+                    return Ok(crate::steer::SteerResult {
+                        agent: name.to_owned(),
+                        steer_id: planned.id,
+                        mode,
+                        delivery: crate::steer::SteerDelivery::Redirected,
+                        run_id: Some(run_id.to_owned()),
+                        pending_count,
+                        note: Some(fallback_note.to_owned()),
+                    });
+                }
+                let mut inner = lock_inner(&self.inner);
+                if let Some(index) = inner.agent_index(name) {
+                    let agent = &mut inner.agents[index];
+                    agent.last_steer_summary = Some(crate::steer::summarize(&planned.text, 120));
+                    agent.last_steer_at = Some(SystemTime::now());
+                    if agent.starting {
+                        agent.wake_pending = true;
+                    } else {
+                        agent.waiting_for_event = false;
+                        agent.event_debounce_at = None;
+                        agent.next_at = Some(now);
+                    }
+                    agent.pending_wake_reason = Some("operator redirect".to_owned());
+                }
+                inner.note(format!("queued redirect for {name}"));
+                Ok(crate::steer::SteerResult {
+                    agent: name.to_owned(),
+                    steer_id: planned.id,
+                    mode,
+                    delivery: crate::steer::SteerDelivery::QueuedNextRun,
+                    run_id: None,
+                    pending_count,
+                    note: Some(
+                        "no active run to interrupt; launching redirected run immediately"
+                            .to_owned(),
+                    ),
+                })
+            }
+        }
+    }
+
+    /// Clear all pending queued steers for `name`, returning how many were removed.
+    pub fn clear_steers(&mut self, name: &str) -> Result<usize, String> {
+        let mut inner = lock_inner(&self.inner);
+        let Some(index) = inner.agent_index(name) else {
+            return Err(format!("there is no agent named `{name}`"));
+        };
+        let state_root = inner.options.layout.state_root().to_path_buf();
+        let cleared = crate::steer::clear_pending(&state_root, name)
+            .map_err(|e| format!("cannot clear pending steers for `{name}`: {e}"))?;
+        if cleared > 0 && crate::steer::pending_count(&state_root, name) == 0 {
+            let (wake_mode, wake_interval_secs) = inner.role_wake_schedule(name);
+            let now = self.clock.now();
+            let agent = &mut inner.agents[index];
+            let steer_triggered = agent.pending_wake_reason.as_deref().is_some_and(|r| {
+                r == "operator steer" || r == "operator redirect" || r == "steer-wake"
+            });
+            if steer_triggered {
+                agent.pending_wake_reason = None;
+                agent.wake_pending = false;
+                if agent.running.is_none()
+                    && !agent.starting
+                    && agent.desired == Desired::Started
+                    && matches!(
+                        agent.session,
+                        SessionState::Restarting { .. } | SessionState::Idle
+                    )
+                {
+                    match wake_mode {
+                        settings::WakeMode::Event => {
+                            agent.waiting_for_event = true;
+                            agent.next_at = None;
+                        }
+                        settings::WakeMode::Periodic | settings::WakeMode::Hybrid => {
+                            if agent.next_at.is_some() {
+                                agent.next_at = Some(now + Duration::from_secs(wake_interval_secs));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        inner.note(format!("cleared {cleared} queued steer(s) for {name}"));
+        Ok(cleared)
+    }
 }
 
 impl EngineApi for Engine {
@@ -2973,6 +3448,17 @@ impl EngineApi for Engine {
                             "native".to_owned()
                         }
                     }),
+                pending_steers: crate::steer::pending_count(
+                    inner.options.layout.state_root(),
+                    &agent.name,
+                ),
+                last_steer_summary: agent.last_steer_summary.clone(),
+                last_steer_at: agent.last_steer_at,
+                mid_turn_steer_supported: self.use_resident_pool
+                    && inner
+                        .settings
+                        .agent(&agent.name)
+                        .is_some_and(|saved| saved.harness().is_native()),
             })
             .collect();
         BoardView {
@@ -3912,6 +4398,20 @@ impl EngineApi for Engine {
                         ))
                     }
                 }
+            }
+            Command::Steer {
+                name,
+                message,
+                mode,
+                wake,
+            } => {
+                drop(inner);
+                self.steer_agent(&name, &message, mode, crate::steer::SteerSource::Tui, wake)
+                    .map(|_| ())
+            }
+            Command::ClearSteers { name } => {
+                drop(inner);
+                self.clear_steers(&name).map(|_| ())
             }
             Command::StartForgejo => {
                 if self.use_resident_pool && inner.webhook.is_none() {
@@ -5265,6 +5765,16 @@ fn session_job(
             guard.agents[index].starting = false;
             guard.agents[index].starting_pid = None;
             guard.agents[index].starting_run_dir = None;
+            if let Err(e) = crate::steer::restore_pending(
+                &request.state_root,
+                &request.agent,
+                &request.role.steers,
+            ) {
+                guard.note(format!(
+                    "cannot restore queued steer(s) for `{}`: {e}",
+                    request.agent
+                ));
+            }
             // `prepared` is dropped here; its owner guard records the ending.
             return;
         }
@@ -5272,11 +5782,23 @@ fn session_job(
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(reason) => {
+            let restore_err = crate::steer::restore_pending(
+                &request.state_root,
+                &request.agent,
+                &request.role.steers,
+            )
+            .err();
             let now = clock.now();
             let mut guard = lock_inner(&inner);
             let Some(index) = guard.agent_index(&request.agent) else {
                 return;
             };
+            if let Some(e) = restore_err {
+                guard.note(format!(
+                    "cannot restore queued steer(s) for `{}`: {e}",
+                    request.agent
+                ));
+            }
             if guard.stopping
                 || guard.generation != generation
                 || guard.agents[index].desired != Desired::Started
@@ -5400,6 +5922,14 @@ fn session_job(
                             vec![RecoveryTarget::Run(request.run_dir.clone())];
                         guard.agents[index].session = SessionState::Blocked { reason };
                         guard.agents[index].next_at = None;
+                        if let Err(msg) = restore_unapplied_steers(
+                            &request.state_root,
+                            &request.agent,
+                            &request.run_dir,
+                            &request.role.steers,
+                        ) {
+                            guard.note(msg);
+                        }
                     }
                     return;
                 }
@@ -5429,6 +5959,14 @@ fn session_job(
                 }
             }
         }
+        if let Err(msg) = restore_unapplied_steers(
+            &request.state_root,
+            &request.agent,
+            &request.run_dir,
+            &request.role.steers,
+        ) {
+            lock_inner(&inner).note(msg);
+        }
         return;
     }
     let started_at = guard.agents[index].starting_since.unwrap_or(now);
@@ -5448,6 +5986,7 @@ fn session_job(
                 timed_out: false,
                 first_ending: None,
                 first_ending_error: None,
+                planned_steers: request.role.steers.clone(),
             });
             guard.agents[index].newest_run = Some(request.run_dir.clone());
             guard.agents[index].activity_refresh_at = None;
@@ -5468,6 +6007,16 @@ fn session_job(
             };
         }
         Err(reason) => {
+            if let Err(e) = crate::steer::restore_pending(
+                &request.state_root,
+                &request.agent,
+                &request.role.steers,
+            ) {
+                guard.note(format!(
+                    "cannot restore queued steer(s) for `{}`: {e}",
+                    request.agent
+                ));
+            }
             guard.agents[index].starting = false;
             guard.agents[index].starting_pid = None;
             guard.agents[index].starting_run_dir = None;
@@ -10517,5 +11066,347 @@ mod tests {
             2,
             "no stale wake_pending may skip NO_WORK_DELAY on a later run"
         );
+    }
+
+    #[test]
+    fn drained_steers_restore_on_prepare_spawn_stop_during_spawn_and_pre_prompt_failure_only() {
+        // 1. Prepare failure restores drained steer.
+        {
+            let root = scratch_root("steer-restore-prepare-fail");
+            let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+            let state_root = Layout::rooted_at(&root).unwrap().state_root().to_path_buf();
+            let s1 = crate::steer::build_planned_steer(
+                "prepare-fail-directive",
+                crate::steer::SteerMode::Queue,
+                crate::steer::SteerSource::ControlCli,
+                false,
+                None,
+            )
+            .unwrap();
+            crate::steer::enqueue(&state_root, "agent-1", &s1, false).unwrap();
+            let clock = Arc::new(FakeClock::new());
+            let fake = Arc::new(FakeSpawner::new());
+            fake.fail_prepare("synthetic prepare failure");
+            let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+            wait_until("prepare failure recorded and steer restored", || {
+                tick(&mut engine, &clock, Duration::ZERO);
+                engine.board().agents[0].last_error.is_some()
+                    && crate::steer::pending_count(&state_root, "agent-1") == 1
+            });
+            let pending = crate::steer::list_pending(&state_root, "agent-1").unwrap();
+            assert_eq!(pending[0].id, s1.id);
+        }
+
+        // 2. Spawn failure restores drained steer.
+        {
+            let root = scratch_root("steer-restore-spawn-fail");
+            let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+            let state_root = Layout::rooted_at(&root).unwrap().state_root().to_path_buf();
+            let s1 = crate::steer::build_planned_steer(
+                "spawn-fail-directive",
+                crate::steer::SteerMode::Queue,
+                crate::steer::SteerSource::ControlCli,
+                false,
+                None,
+            )
+            .unwrap();
+            crate::steer::enqueue(&state_root, "agent-1", &s1, false).unwrap();
+            let clock = Arc::new(FakeClock::new());
+            let fake = Arc::new(FakeSpawner::new());
+            fake.fail_spawn("synthetic spawn failure");
+            let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+            wait_until("spawn failure recorded and steer restored", || {
+                tick(&mut engine, &clock, Duration::ZERO);
+                engine.board().agents[0].last_error.is_some()
+                    && crate::steer::pending_count(&state_root, "agent-1") == 1
+            });
+            let pending = crate::steer::list_pending(&state_root, "agent-1").unwrap();
+            assert_eq!(pending[0].id, s1.id);
+        }
+
+        // 3. Stop during in-flight spawn (`called_off`) restores drained steer.
+        {
+            let root = scratch_root("steer-restore-stop-during-spawn");
+            let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+            let state_root = Layout::rooted_at(&root).unwrap().state_root().to_path_buf();
+            let s1 = crate::steer::build_planned_steer(
+                "stop-during-spawn-directive",
+                crate::steer::SteerMode::Queue,
+                crate::steer::SteerSource::ControlCli,
+                false,
+                None,
+            )
+            .unwrap();
+            crate::steer::enqueue(&state_root, "agent-1", &s1, false).unwrap();
+            let clock = Arc::new(FakeClock::new());
+            let fake = Arc::new(FakeSpawner::new());
+            let (pid_rx, release) = fake.block_next_spawn();
+            let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+            tick(&mut engine, &clock, Duration::ZERO);
+            let _pid = pid_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("spawn blocked");
+            assert_eq!(crate::steer::pending_count(&state_root, "agent-1"), 0);
+            engine
+                .send(Command::Stop {
+                    name: "agent-1".to_owned(),
+                })
+                .expect("stop during spawn");
+            let _ = release.send(());
+            wait_until("called_off restored unapplied steer", || {
+                crate::steer::pending_count(&state_root, "agent-1") == 1
+            });
+            let pending = crate::steer::list_pending(&state_root, "agent-1").unwrap();
+            assert_eq!(pending[0].id, s1.id);
+        }
+
+        // 4. Pre-prompt run failure (no Record::OperatorSteer in transcript.jsonl) restores steer;
+        //    post-prompt failure (Record::OperatorSteer present) does NOT double-restore it.
+        {
+            let root = scratch_root("steer-restore-pre-vs-post-prompt");
+            let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+            let state_root = Layout::rooted_at(&root).unwrap().state_root().to_path_buf();
+            let s1 = crate::steer::build_planned_steer(
+                "pre-prompt-fail-directive",
+                crate::steer::SteerMode::Queue,
+                crate::steer::SteerSource::ControlCli,
+                false,
+                None,
+            )
+            .unwrap();
+            crate::steer::enqueue(&state_root, "agent-1", &s1, false).unwrap();
+            let clock = Arc::new(FakeClock::new());
+            let fake = Arc::new(FakeSpawner::new());
+            let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+            tick(&mut engine, &clock, Duration::ZERO);
+            wait_started(&fake, 1);
+            // Run #1 crashes immediately before writing OperatorSteer to transcript.jsonl.
+            fake.finish_current(1);
+            tick(&mut engine, &clock, Duration::ZERO);
+            assert_eq!(
+                crate::steer::pending_count(&state_root, "agent-1"),
+                1,
+                "pre-prompt run crash must restore unapplied steer"
+            );
+            let restored = crate::steer::list_pending(&state_root, "agent-1").unwrap();
+            assert_eq!(restored[0].id, s1.id);
+
+            // Advance past failure backoff so Run #2 picks up the restored steer.
+            tick(&mut engine, &clock, Duration::from_secs(60));
+            wait_started(&fake, 2);
+            let run2_dir = fake.last_run_dir().expect("run #2 dir");
+            // Simulate prompt assembly having recorded OperatorSteer in transcript.jsonl.
+            let mut transcript = crate::transcript::Transcript::open(&run2_dir).unwrap();
+            transcript
+                .append(&crate::transcript::Record::operator_steer(
+                    &s1.id,
+                    "queue",
+                    "control_cli",
+                    "queued_next_run",
+                    &s1.text,
+                ))
+                .unwrap();
+            fake.finish_current(1);
+            tick(&mut engine, &clock, Duration::ZERO);
+            assert_eq!(
+                crate::steer::pending_count(&state_root, "agent-1"),
+                0,
+                "already-applied steer must NOT be restored again after later failure"
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_role_redirect_wake_prioritizes_front_and_clear_steers_clears_operator_wake() {
+        let root = scratch_root("steer-priority-and-clear");
+        let settings = write_ready(&root, &[("agent-1", Desired::Stopped)]);
+        let state_root = Layout::rooted_at(&root).unwrap().state_root().to_path_buf();
+        let older = crate::steer::build_planned_steer(
+            "older-queued",
+            crate::steer::SteerMode::Queue,
+            crate::steer::SteerSource::ControlCli,
+            false,
+            None,
+        )
+        .unwrap();
+        crate::steer::enqueue(&state_root, "agent-1", &older, false).unwrap();
+
+        let clock = Arc::new(FakeClock::new());
+        let fake = Arc::new(FakeSpawner::new());
+        let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+
+        // P2-2: redirect --wake on stopped role must place directive at front ahead of older queued steers.
+        let res = engine
+            .steer_agent(
+                "agent-1",
+                "urgent-redirect",
+                crate::steer::SteerMode::Redirect,
+                crate::steer::SteerSource::ControlCli,
+                true,
+            )
+            .expect("redirect --wake succeeds");
+        assert_eq!(res.delivery, crate::steer::SteerDelivery::WokeAndQueued);
+        let ordered = crate::steer::list_pending(&state_root, "agent-1").unwrap();
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].text, "urgent-redirect");
+        assert_eq!(ordered[1].text, "older-queued");
+
+        // Launch run #1 so agent is actively running, then queue a steer and clear it before run ends.
+        tick(&mut engine, &clock, Duration::ZERO);
+        wait_started(&fake, 1);
+        engine
+            .steer_agent(
+                "agent-1",
+                "withdrawn-steer",
+                crate::steer::SteerMode::Queue,
+                crate::steer::SteerSource::ControlCli,
+                false,
+            )
+            .expect("queue while running");
+        let cleared = engine.clear_steers("agent-1").expect("clear steers");
+        assert_eq!(cleared, 1);
+
+        // Run #1 finishes with NoWork; because the queued steer was cleared, NO immediate follow-up run starts.
+        let run1_dir = fake.last_run_dir().expect("run #1 dir");
+        write_terminal_record(&run1_dir, run::RunOutcome::NoWork, "no assigned work");
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        assert_eq!(
+            fake.counts().1,
+            1,
+            "clearing the withdrawn steer must cancel the steer wake so no empty follow-up run starts"
+        );
+
+        // P2-3: Queuing then clearing a steer while idle (SessionState::Restarting or Idle)
+        // must also cancel the immediate `next_at = now` trigger so tick(ZERO) launches no empty run.
+        engine
+            .steer_agent(
+                "agent-1",
+                "idle-withdrawn",
+                crate::steer::SteerMode::Queue,
+                crate::steer::SteerSource::ControlCli,
+                false,
+            )
+            .expect("queue while idle");
+        assert_eq!(engine.clear_steers("agent-1").unwrap(), 1);
+        tick(&mut engine, &clock, Duration::ZERO);
+        assert_eq!(
+            fake.counts().1,
+            1,
+            "clearing an idle queued steer must NOT trigger an immediate empty run"
+        );
+    }
+
+    #[test]
+    fn timed_out_pre_prompt_run_restores_unapplied_steer_and_redirect_fallback_recycles_runtime() {
+        // 1. R2 P1-1: SessionEnd::TimedOut before Record::OperatorSteer is written restores steer.
+        {
+            let root = scratch_root("steer-restore-timeout");
+            let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+            let state_root = Layout::rooted_at(&root).unwrap().state_root().to_path_buf();
+            let s1 = crate::steer::build_planned_steer(
+                "timeout-pre-prompt-directive",
+                crate::steer::SteerMode::Queue,
+                crate::steer::SteerSource::ControlCli,
+                false,
+                None,
+            )
+            .unwrap();
+            crate::steer::enqueue(&state_root, "agent-1", &s1, false).unwrap();
+            let clock = Arc::new(FakeClock::new());
+            let fake = Arc::new(FakeSpawner::new());
+            let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+            tick(&mut engine, &clock, Duration::ZERO);
+            wait_started(&fake, 1);
+
+            // Advance past session_timeout so Engine times out Run #1 (no OperatorSteer recorded).
+            tick(&mut engine, &clock, DEFAULT_SESSION_TIMEOUT + Duration::from_secs(5));
+            fake.finish_current(1);
+            tick(&mut engine, &clock, Duration::ZERO);
+            assert_eq!(
+                crate::steer::pending_count(&state_root, "agent-1"),
+                1,
+                "pre-prompt SessionEnd::TimedOut must restore unapplied steer"
+            );
+            let restored = crate::steer::list_pending(&state_root, "agent-1").unwrap();
+            assert_eq!(restored[0].id, s1.id);
+        }
+
+        // 2. R2 P1-2: When interrupt_on_runtime rejects/fails during Redirect, Engine must
+        //    recycle the resident runtime via harness_pool.stop_role so no stale turn survives.
+        {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+
+            let root = crate::test_support::short_scratch_root("rt-redir-fb");
+            let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+            let clock = Arc::new(FakeClock::new());
+            let fake = Arc::new(FakeSpawner::new());
+            let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+            tick(&mut engine, &clock, Duration::ZERO);
+            wait_started(&fake, 1);
+
+            // Attach a real dummy resident runtime child + Unix socket that rejects Interrupt.
+            let rt_sock = root.join("rt.sock");
+            let rt_pid = root.join("rt.pid");
+            let listener = UnixListener::bind(&rt_sock).expect("bind rejecting rt sock");
+            let reject_thread = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut line = String::new();
+                    let _ = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+                    let err_frame = crate::harness_runtime::RuntimeFrame::Error {
+                        message: "OpenCode session id not yet observable".to_owned(),
+                    };
+                    let _ = writeln!(stream, "{}", serde_json::to_string(&err_frame).unwrap());
+                    let _ = stream.flush();
+                }
+            });
+            let mut dummy_cmd = std::process::Command::new("/bin/sleep");
+            dummy_cmd.arg("30");
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                dummy_cmd.process_group(0);
+            }
+            let dummy_child = dummy_cmd.spawn().expect("spawn dummy resident runtime");
+            let dummy_pid = dummy_child.id();
+            fs::write(&rt_pid, format!("{dummy_pid}
+")).unwrap();
+            let cookie = crate::mode::random_hex_256().unwrap();
+            engine
+                .harness_pool
+                .lock()
+                .unwrap()
+                .insert_test_entry("agent-1", rt_sock.clone(), rt_pid.clone(), cookie, dummy_child);
+
+            let res = engine
+                .steer_agent(
+                    "agent-1",
+                    "force redirect",
+                    crate::steer::SteerMode::Redirect,
+                    crate::steer::SteerSource::ControlCli,
+                    false,
+                )
+                .expect("redirect fallback succeeds cleanly");
+            reject_thread.join().unwrap();
+            assert_eq!(res.delivery, crate::steer::SteerDelivery::Redirected);
+            assert!(
+                res.note.as_deref().unwrap_or("").contains("recycled resident runtime"),
+                "expected honest fallback note, got: {:?}",
+                res.note
+            );
+            // Resident runtime MUST be gone from HarnessPool and its socket/pid unlinked!
+            assert!(
+                engine
+                    .harness_pool
+                    .lock()
+                    .unwrap()
+                    .role_socket("agent-1")
+                    .is_none(),
+                "redirect fallback must tear down the resident runtime"
+            );
+            assert!(!rt_sock.exists(), "resident runtime socket must be unlinked");
+            assert!(!rt_pid.exists(), "resident runtime pid file must be unlinked");
+        }
     }
 }

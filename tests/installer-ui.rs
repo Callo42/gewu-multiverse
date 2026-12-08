@@ -44,13 +44,13 @@ fn program(
         id: id.to_owned(),
         label: label.to_owned(),
         version: match id {
-            "pi" => "1.6.1",
-            "codex" => "0.172.0",
+            "pi" => "1.8.0",
+            "codex" => "0.174.0",
             "dsh" => "0.2.2-rc.5",
-            _ => "2.4.2",
+            _ => "2.4.5",
         }
         .to_owned(),
-        installed_version: installed.then(|| "1.6.1".to_owned()),
+        installed_version: installed.then(|| "1.8.0".to_owned()),
         installed,
         license: "MIT".to_owned(),
         download_mb: match id {

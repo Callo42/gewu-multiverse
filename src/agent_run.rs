@@ -118,6 +118,8 @@ pub enum RunEnding {
     NoWork,
     /// The model finished, but at least one tool call failed. It is never `✓`.
     Warned,
+    /// The run was cleanly stopped (for example by an operator redirect).
+    Stopped,
 }
 
 impl RunEnd {
@@ -167,6 +169,15 @@ impl RunEnd {
             exit_code: 0,
             reason: Some(reason.into()),
             ending: RunEnding::Warned,
+        }
+    }
+
+    /// A run that was cleanly stopped (for example by an operator redirect).
+    pub fn stopped(reason: impl Into<String>) -> Self {
+        Self {
+            exit_code: 0,
+            reason: Some(reason.into()),
+            ending: RunEnding::Stopped,
         }
     }
 
@@ -2134,7 +2145,7 @@ pub fn execute(run_dir: &Path) -> RunEnd {
     // complete. Remote work outranks a refused or failed write; a local-only change
     // is a warning naming the work; a run that only read is no work; a run with no
     // work fact is never a success.
-    if end.is_success() {
+    if end.is_success() && end.ending != RunEnding::Stopped {
         let base = end.ending;
         let ending = decide_ending(base, &facts);
         if ending != base {
@@ -2182,6 +2193,7 @@ pub fn execute(run_dir: &Path) -> RunEnd {
             RunEnding::Refused => RunOutcome::Refused,
             RunEnding::NoWork => RunOutcome::NoWork,
             RunEnding::Warned => RunOutcome::Warned,
+            RunEnding::Stopped => RunOutcome::Stopped,
         }
     };
     if let Err(error) = crate::run::request_natural_finish(
@@ -2421,6 +2433,41 @@ fn run(plan: &RunPlan, run_dir: &Path, transcript: &mut Transcript, log: &mut Ru
         hydrated.prompt
     } else {
         instruction
+    };
+
+    // Append one-shot queued operator steering directives (works for both legacy
+    // `ContextMode::None` and `SelfOnly`; byte-for-byte no-op when empty).
+    let hydrated_instruction = if role_plan.steers.is_empty() {
+        hydrated_instruction
+    } else {
+        for steer in &role_plan.steers {
+            let redacted = secret.redact(&steer.text);
+            let delivery = if steer.prior_run_redirected {
+                crate::steer::SteerDelivery::Redirected
+            } else if role_plan.wake_reason == "steer-wake" {
+                crate::steer::SteerDelivery::WokeAndQueued
+            } else {
+                crate::steer::SteerDelivery::QueuedNextRun
+            };
+            let _ = transcript.append(&Record::operator_steer(
+                &steer.id,
+                steer.mode.as_str(),
+                steer.source.as_str(),
+                delivery.as_str(),
+                &redacted,
+            ));
+            log.line(&format!(
+                "operator steer applied ({}, {}): {}",
+                steer.mode.as_str(),
+                delivery.as_str(),
+                crate::steer::summarize(&redacted, 200)
+            ));
+        }
+        crate::steer::append_operator_directives(
+            &hydrated_instruction,
+            &role_plan.steers,
+            Some(&secret),
+        )
     };
 
     if let Some(native_plan) = native_plan.as_ref() {
@@ -2819,6 +2866,11 @@ fn model_loop(
                 }),
                 // The final summary is the run's own result row for every clean
                 // finish, not only the refused and no-work ones (review B2).
+                RunEnding::Stopped => RunEnd::stopped(if summary.is_empty() {
+                    "the run was stopped".to_owned()
+                } else {
+                    summary
+                }),
                 RunEnding::Succeeded => RunEnd::completed(if summary.is_empty() {
                     finished
                 } else {

@@ -302,6 +302,196 @@ pub fn ensure_dir_nofollow_under(root: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Open an existing directory `target` strictly beneath `root` without creating
+/// missing directories and without following any symlink component. Returns
+/// `Ok(None)` when `root` or any intermediate component does not exist.
+fn open_existing_dir_nofollow_under(
+    root: &Path,
+    target: &Path,
+) -> io::Result<Option<std::os::fd::OwnedFd>> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::{Mode, fstat};
+    use std::path::Component;
+
+    let my_uid = rustix::process::geteuid().as_raw();
+    let mut cur = match open(
+        root,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(e) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} must be a regular directory (not a symlink): {e}",
+                    root.display()
+                ),
+            ));
+        }
+    };
+    let root_stat = fstat(&cur).map_err(|e| io::Error::other(e.to_string()))?;
+    if root_stat.st_uid != my_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not owned by the current user", root.display()),
+        ));
+    }
+    let rel = target.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is outside protected root {}",
+                target.display(),
+                root.display()
+            ),
+        )
+    })?;
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                let next = match openat(
+                    &cur,
+                    seg,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(Errno::ENOENT) => return Ok(None),
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "component `{}` under {} is a symlink or non-directory and cannot be traversed: {e}",
+                                seg.to_string_lossy(),
+                                root.display()
+                            ),
+                        ));
+                    }
+                };
+                let st = fstat(&next).map_err(|e| io::Error::other(e.to_string()))?;
+                if st.st_uid != my_uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "component `{}` under {} is not owned by the current user",
+                            seg.to_string_lossy(),
+                            root.display()
+                        ),
+                    ));
+                }
+                cur = next;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} contains disallowed path traversal", target.display()),
+                ));
+            }
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// List and read regular UTF-8 files with `extension` inside `dir` strictly
+/// beneath `root`, pinning every directory component and file open with
+/// `O_NOFOLLOW` and `st_uid == euid` and enforcing `max_file_bytes`.
+/// Returns `(file_name, contents)` sorted lexicographically by `file_name`.
+pub fn list_private_regular_files_nofollow_under(
+    root: &Path,
+    dir: &Path,
+    extension: &str,
+    max_file_bytes: u64,
+) -> io::Result<Vec<(String, String)>> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+
+    let Some(dir_fd) = open_existing_dir_nofollow_under(root, dir)? else {
+        return Ok(Vec::new());
+    };
+    let my_uid = rustix::process::geteuid().as_raw();
+    use std::os::fd::AsRawFd;
+
+    let proc_dir = format!("/proc/self/fd/{}", dir_fd.as_raw_fd());
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&proc_dir)? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        if Path::new(name).extension().and_then(|s| s.to_str()) == Some(extension) {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let Ok(fd) = openat(
+            &dir_fd,
+            name.as_str(),
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let mut file = fs::File::from(fd);
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.uid() != my_uid || meta.len() > max_file_bytes {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if (&mut file).take(max_file_bytes + 1).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        if buf.len() as u64 > max_file_bytes {
+            continue;
+        }
+        if let Ok(text) = String::from_utf8(buf) {
+            out.push((name, text));
+        }
+    }
+    Ok(out)
+}
+
+/// Unlink one regular file `file_name` inside `dir` strictly beneath `root`
+/// using fd-relative `O_NOFOLLOW` directory walk and `unlinkat`.
+pub fn unlink_nofollow_under(root: &Path, dir: &Path, file_name: &str) -> io::Result<bool> {
+    use nix::errno::Errno;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid file name `{file_name}`"),
+        ));
+    }
+    let Some(dir_fd) = open_existing_dir_nofollow_under(root, dir)? else {
+        return Ok(false);
+    };
+    match unlinkat(&dir_fd, file_name, UnlinkatFlags::NoRemoveDir) {
+        Ok(()) => Ok(true),
+        Err(Errno::ENOENT) => Ok(false),
+        Err(e) => Err(io::Error::from_raw_os_error(e as i32)),
+    }
+}
+
 /// Write a mode-0600 file strictly beneath `root`, performing the entire directory
 /// walk, staging file creation (`O_CREAT | O_EXCL | O_NOFOLLOW`), `fchmod`, and
 /// `renameat` relative to the pinned parent directory file descriptor so concurrent

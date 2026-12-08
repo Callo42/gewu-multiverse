@@ -63,6 +63,7 @@ pub mod paths;
 pub mod pull_gate;
 pub mod role_mcp;
 pub mod run;
+pub mod steer;
 pub mod time;
 pub mod transcript;
 pub mod webhook;

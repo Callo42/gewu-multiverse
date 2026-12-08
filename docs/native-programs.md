@@ -23,11 +23,11 @@ the Responses bridge; `pi` exposes only `read`, `bash`, `edit`, and `write`).
 | id | version | official package | licence | protocols | resident runtime mode |
 | --- | --- | --- | --- | --- | --- |
 | `dsh` *(fresh default)* | 0.2.2-rc.5 | `@deepseek-ai/dsh` npm package, locked closure | MIT | Chat Completions, Responses, Anthropic Messages | `dsh --profile sdk` (ephemeral `sessionId` per wake) |
-| `pi` | 1.6.1 | `github.com/earendil-works/pi` release tarball | MIT | Chat Completions, Responses, Anthropic Messages | `pi --mode rpc --no-session` (`new_session` per wake) |
-| `codex` | 0.172.0 | `github.com/openai/codex` release package | Apache-2.0 | Responses | `codex app-server --listen stdio://` (`ephemeral: true` thread per wake) |
-| `opencode` | 2.4.2 | `@opencode/cli` npm package | MIT | Chat Completions, Responses, Anthropic Messages | `opencode serve` (archived session deleted after each wake) |
+| `pi` | 1.8.0 | `github.com/earendil-works/pi` release tarball | MIT | Chat Completions, Responses, Anthropic Messages | `pi --mode rpc --no-session` (`new_session` per wake) |
+| `codex` | 0.174.0 | `github.com/openai/codex` release package | Apache-2.0 | Responses | `codex app-server --listen stdio://` (`ephemeral: true` thread per wake) |
+| `opencode` | 2.4.5 | `@opencode/cli` npm package | MIT | Chat Completions, Responses, Anthropic Messages | `opencode serve` (archived session deleted after each wake) |
 
-Codex is Responses-only. Codex 0.172.0 declares MCP tools inside the Responses
+Codex is Responses-only. Codex 0.174.0 declares MCP tools inside the Responses
 `namespace` extension, which a connection that speaks only plain function calling
 cannot see. For a Codex run the supervisor opens a second loopback transport in front
 of the configured model address: each nested tool is sent as a plain function named
@@ -187,3 +187,22 @@ The candidate's live tests use an isolated bundled Forgejo and a loopback
   open a pull request and comment as the agent. The MCP target is added to the
   run-private OpenCode server after the warm session, and the product admits it only
   after all six tools register.
+
+## Mid-turn steering and clean turn interrupt (`v0.3.0`)
+
+Each per-role resident `RoleRuntimeHost` (`runtime.sock`, authenticated by `SO_PEERCRED`
+and a per-boot 256-bit `0600` cookie) accepts concurrent `Steer` and `Interrupt` control
+frames while an ephemeral turn is active:
+
+- **DeepSeek Harness (`0.2.2-rc.5`):** a read-only `--patch` Cordis plugin
+  (`gewu-steer-bridge.mjs` in `ro_dir`) invokes the public `dsh-agent` `agent.steer()`
+  and `agent.cancel({ kind: 'user' }, { keepInbox: false })` APIs over a single boot-time
+  Unix stream authenticated with a one-shot 256-bit nonce; the listening socket and nonce
+  file are both closed and unlinked immediately after the `initialize` handshake and before any turn starts.
+- **Pi (`1.8.0`):** native RPC `steer` plus `clear_queue` + `abort`.
+- **Codex (`0.174.0`):** native `app-server` JSON-RPC `turn/steer` (pinned to the active
+  `expectedTurnId`) and `turn/interrupt`.
+- **OpenCode (`2.4.5`):** native HTTP `POST /api/session/{id}/prompt` (`delivery: "steer"`)
+  and `POST /api/session/{id}/interrupt?resume=false`.
+- **Built-in (legacy):** frozen loop; `steer` transparently falls back to durable queue and
+  `redirect` cleanly stops and relaunches while preserving workspace edits.

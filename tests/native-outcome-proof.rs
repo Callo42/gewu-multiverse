@@ -50,7 +50,7 @@ impl Drop for Scratch {
 }
 
 fn install_pi(data_root: &Path, source: &Path) {
-    let root = data_root.join("harnesses/pi/1.6.1");
+    let root = data_root.join("harnesses/pi/1.8.0");
     fs::create_dir_all(root.join("pi")).expect("fixture dir");
     let target = root.join("pi/pi");
     if !target.exists() {
@@ -61,7 +61,7 @@ fn install_pi(data_root: &Path, source: &Path) {
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("fixture mode");
     let record = InstallRecord {
         program: "pi".to_owned(),
-        version: "1.6.1".to_owned(),
+        version: "1.8.0".to_owned(),
         sha256: "fixture".to_owned(),
         license: "MIT".to_owned(),
         entrypoint: "pi/pi".to_owned(),
@@ -424,8 +424,8 @@ fn install_source(
 
 fn harness_source(harness: &str) -> (Program, String, String) {
     match harness {
-        "pi" => (Program::Pi, "1.6.1".to_owned(), "pi/pi".to_owned()),
-        "codex" => (Program::Codex, "0.172.0".to_owned(), "bin/codex".to_owned()),
+        "pi" => (Program::Pi, "1.8.0".to_owned(), "pi/pi".to_owned()),
+        "codex" => (Program::Codex, "0.174.0".to_owned(), "bin/codex".to_owned()),
         "dsh" => (
             Program::Dsh,
             "0.2.2-rc.5".to_owned(),
@@ -433,7 +433,7 @@ fn harness_source(harness: &str) -> (Program, String, String) {
         ),
         "opencode" => (
             Program::Opencode,
-            "2.4.2".to_owned(),
+            "2.4.5".to_owned(),
             "package/bin/opencode".to_owned(),
         ),
         other => panic!("unknown harness {other}"),

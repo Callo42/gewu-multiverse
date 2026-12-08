@@ -284,6 +284,18 @@ pub struct AgentView {
     pub next_program: Option<RunProgramView>,
     /// The selected Codex sandbox mode (`native`/`full-access`), when Codex.
     pub codex_sandbox: Option<String>,
+    /// Number of durable operator steers queued for the next run.
+    #[serde(default)]
+    pub pending_steers: usize,
+    /// Single-line redacted summary of the most recent operator steer, if any.
+    #[serde(default)]
+    pub last_steer_summary: Option<String>,
+    /// Timestamp of the most recent operator steer, if any.
+    #[serde(default)]
+    pub last_steer_at: Option<SystemTime>,
+    /// Whether this agent's active program supports live mid-turn steer injection.
+    #[serde(default)]
+    pub mid_turn_steer_supported: bool,
 }
 
 /// One agent's kept program and model, named on the upgrade screen.
@@ -475,6 +487,17 @@ pub enum Command {
         name: String,
     },
     Stop {
+        name: String,
+    },
+    /// Send a one-shot operator steering directive (`steer`, `queue`, or `redirect`).
+    Steer {
+        name: String,
+        message: String,
+        mode: crate::steer::SteerMode,
+        wake: bool,
+    },
+    /// Clear all pending queued steers for one agent.
+    ClearSteers {
         name: String,
     },
     /// Fetch (if needed), prepare and start the bundled Forgejo.

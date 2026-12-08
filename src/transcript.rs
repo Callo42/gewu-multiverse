@@ -214,6 +214,21 @@ pub enum Record {
         /// The bounded, redacted text.
         text: String,
     },
+    /// An operator steering directive applied to this run (queued at start or injected mid-turn).
+    OperatorSteer {
+        /// When.
+        ts: String,
+        /// Unique steer identifier.
+        steer_id: String,
+        /// `steer`, `queue`, or `redirect`.
+        mode: String,
+        /// `tui` or `control_cli`.
+        source: String,
+        /// `injected_mid_turn`, `queued_next_run`, `woke_and_queued`, or `redirected`.
+        delivery: String,
+        /// Redacted directive text.
+        text: String,
+    },
     /// The model call is in flight.
     ///
     /// Written **before** the request goes out, so a run that is waiting on a slow
@@ -514,6 +529,24 @@ impl Record {
         }
     }
 
+    /// One operator steering directive applied to this run.
+    pub fn operator_steer(
+        steer_id: &str,
+        mode: &str,
+        source: &str,
+        delivery: &str,
+        text: impl Into<String>,
+    ) -> Self {
+        Record::OperatorSteer {
+            ts: stamp(),
+            steer_id: steer_id.to_owned(),
+            mode: mode.to_owned(),
+            source: source.to_owned(),
+            delivery: delivery.to_owned(),
+            text: text.into(),
+        }
+    }
+
     /// The record of a model request about to be sent.
     pub fn model_request(
         run_id: &str,
@@ -678,6 +711,7 @@ impl Record {
             Record::RunLimits { .. } => "run_limits",
             Record::NativeStarted { .. } => "native_started",
             Record::NativeText { .. } => "native_text",
+            Record::OperatorSteer { .. } => "operator_steer",
             Record::ModelRequestSent { .. } => "model_request_sent",
             Record::ModelRequest { .. } => "model_request",
             Record::ModelReply { .. } => "model_reply",
@@ -700,6 +734,7 @@ impl Record {
             | Record::RunLimits { ts, .. }
             | Record::NativeStarted { ts, .. }
             | Record::NativeText { ts, .. }
+            | Record::OperatorSteer { ts, .. }
             | Record::ModelRequestSent { ts, .. }
             | Record::ModelRequest { ts, .. }
             | Record::ModelReply { ts, .. }

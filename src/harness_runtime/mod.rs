@@ -109,6 +109,18 @@ pub enum RuntimeRequest {
         ledger: PathBuf,
         counter: PathBuf,
     },
+    Steer {
+        cookie: String,
+        run_id: String,
+        steer_id: String,
+        mode: String,
+        source: String,
+        text: String,
+    },
+    Interrupt {
+        cookie: String,
+        run_id: String,
+    },
 }
 
 impl RuntimeRequest {
@@ -116,20 +128,49 @@ impl RuntimeRequest {
         match self {
             Self::Ping { cookie }
             | Self::Shutdown { cookie }
-            | Self::Execute { cookie, .. } => cookie,
+            | Self::Execute { cookie, .. }
+            | Self::Steer { cookie, .. }
+            | Self::Interrupt { cookie, .. } => cookie,
         }
     }
 }
 
-/// Streamed response frame sent from `RoleRuntimeHost` back to `--run-agent`.
+/// Streamed response frame sent from `RoleRuntimeHost` back to `--run-agent` or control callers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeFrame {
     Pong,
-    Event { line: String },
-    Stderr { line: String },
-    Done { exit_code: i32 },
-    Error { message: String },
+    Event {
+        line: String,
+    },
+    Stderr {
+        line: String,
+    },
+    SteerApplied {
+        steer_id: String,
+        mode: String,
+        source: String,
+        text: String,
+    },
+    Steered {
+        delivery: crate::steer::SteerDelivery,
+    },
+    Interrupted,
+    Done {
+        exit_code: i32,
+        #[serde(default)]
+        interrupted: bool,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Outcome of one ephemeral turn on a resident role runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeTurnOutcome {
+    pub exit_code: i32,
+    pub interrupted: bool,
 }
 
 /// Compute a stable configuration fingerprint for one role's resident runtime.
@@ -253,6 +294,16 @@ impl HarnessPool {
     /// Runtime directory for one role under `<state-root>/<agent>/runtime/`.
     pub fn role_runtime_dir(state_root: &Path, agent: &str) -> PathBuf {
         state_root.join(agent).join("runtime")
+    }
+
+    /// Return `(socket_path, auth_cookie)` for a live resident role runtime, if running.
+    pub fn role_socket(&mut self, agent: &str) -> Option<(PathBuf, String)> {
+        let entry = self.entries.get_mut(agent)?;
+        if matches!(entry.child.try_wait(), Ok(None)) && entry.socket.exists() {
+            Some((entry.socket.clone(), entry.auth_cookie.clone()))
+        } else {
+            None
+        }
     }
 
     /// Ensure a live per-role resident runtime matching `spec.fingerprint` is ready,
@@ -390,6 +441,30 @@ impl HarnessPool {
         }
         let _ = fs::remove_file(&entry.socket);
         let _ = fs::remove_file(&entry.pid_file);
+    }
+
+    /// Register a synthetic resident runtime entry in tests (real child + Unix socket)
+    /// to verify Engine redirect fallback recycles the resident runtime cleanly.
+    #[cfg(test)]
+    pub(crate) fn insert_test_entry(
+        &mut self,
+        agent: &str,
+        socket: PathBuf,
+        pid_file: PathBuf,
+        auth_cookie: String,
+        child: Child,
+    ) {
+        self.entries.insert(
+            agent.to_owned(),
+            PoolEntry {
+                fingerprint: "test-fp".to_owned(),
+                socket,
+                pid_file,
+                auth_cookie,
+                child,
+                _keepalive: None,
+            },
+        );
     }
 
     /// Stop all resident role runtimes on engine shutdown.
@@ -659,6 +734,96 @@ fn send_shutdown_socket(socket: &Path, cookie: &str) {
 pub enum RuntimeOutput<'a> {
     Event(&'a str),
     Stderr(&'a str),
+    SteerApplied {
+        steer_id: &'a str,
+        mode: &'a str,
+        source: &'a str,
+        text: &'a str,
+    },
+}
+
+/// Client helper called by Engine to inject a mid-turn steer into an active turn.
+#[allow(clippy::too_many_arguments)]
+pub fn steer_on_runtime(
+    socket: &Path,
+    cookie: &str,
+    run_id: &str,
+    steer_id: &str,
+    mode: crate::steer::SteerMode,
+    source: crate::steer::SteerSource,
+    text: &str,
+) -> Result<crate::steer::SteerDelivery, String> {
+    if cookie.is_empty() {
+        return Err("role runtime cookie is missing".to_owned());
+    }
+    let mut stream = connect_unix_safe(socket)
+        .map_err(|e| format!("cannot connect to role runtime {}: {e}", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = RuntimeRequest::Steer {
+        cookie: cookie.to_owned(),
+        run_id: run_id.to_owned(),
+        steer_id: steer_id.to_owned(),
+        mode: mode.as_str().to_owned(),
+        source: source.as_str().to_owned(),
+        text: text.to_owned(),
+    };
+    let line = serde_json::to_string(&req)
+        .map_err(|e| format!("cannot serialize steer request: {e}"))?;
+    writeln!(stream, "{line}")
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("cannot send steer request: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut buf = String::new();
+    let n = reader
+        .read_line(&mut buf)
+        .map_err(|e| format!("role runtime steer response failed: {e}"))?;
+    if n == 0 {
+        return Err("role runtime closed steer connection without response".to_owned());
+    }
+    let frame: RuntimeFrame = serde_json::from_str(buf.trim())
+        .map_err(|e| format!("role runtime returned malformed steer response: {e}"))?;
+    match frame {
+        RuntimeFrame::Steered { delivery } => Ok(delivery),
+        RuntimeFrame::Error { message } => Err(message),
+        other => Err(format!("unexpected steer response frame: {other:?}")),
+    }
+}
+
+/// Client helper called by Engine to cleanly interrupt an active turn (`redirect`)
+/// without tearing down the warm resident harness process.
+pub fn interrupt_on_runtime(socket: &Path, cookie: &str, run_id: &str) -> Result<(), String> {
+    if cookie.is_empty() {
+        return Err("role runtime cookie is missing".to_owned());
+    }
+    let mut stream = connect_unix_safe(socket)
+        .map_err(|e| format!("cannot connect to role runtime {}: {e}", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = RuntimeRequest::Interrupt {
+        cookie: cookie.to_owned(),
+        run_id: run_id.to_owned(),
+    };
+    let line = serde_json::to_string(&req)
+        .map_err(|e| format!("cannot serialize interrupt request: {e}"))?;
+    writeln!(stream, "{line}")
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("cannot send interrupt request: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut buf = String::new();
+    let n = reader
+        .read_line(&mut buf)
+        .map_err(|e| format!("role runtime interrupt response failed: {e}"))?;
+    if n == 0 {
+        return Err("role runtime closed interrupt connection without response".to_owned());
+    }
+    let frame: RuntimeFrame = serde_json::from_str(buf.trim())
+        .map_err(|e| format!("role runtime returned malformed interrupt response: {e}"))?;
+    match frame {
+        RuntimeFrame::Interrupted => Ok(()),
+        RuntimeFrame::Error { message } => Err(message),
+        other => Err(format!("unexpected interrupt response frame: {other:?}")),
+    }
 }
 
 /// Client helper called by `--run-agent` (`agent_run/native.rs`) to execute one
@@ -674,7 +839,7 @@ pub fn execute_on_runtime(
     ledger: &Path,
     counter: &Path,
     mut on_output: impl FnMut(RuntimeOutput<'_>),
-) -> Result<i32, String> {
+) -> Result<RuntimeTurnOutcome, String> {
     if cookie.is_empty() {
         return Err("role runtime cookie is missing".to_owned());
     }
@@ -712,9 +877,28 @@ pub fn execute_on_runtime(
         match frame {
             RuntimeFrame::Event { line } => on_output(RuntimeOutput::Event(&line)),
             RuntimeFrame::Stderr { line } => on_output(RuntimeOutput::Stderr(&line)),
-            RuntimeFrame::Done { exit_code } => return Ok(exit_code),
+            RuntimeFrame::SteerApplied {
+                steer_id,
+                mode,
+                source,
+                text,
+            } => on_output(RuntimeOutput::SteerApplied {
+                steer_id: &steer_id,
+                mode: &mode,
+                source: &source,
+                text: &text,
+            }),
+            RuntimeFrame::Done {
+                exit_code,
+                interrupted,
+            } => {
+                return Ok(RuntimeTurnOutcome {
+                    exit_code,
+                    interrupted,
+                });
+            }
             RuntimeFrame::Error { message } => return Err(message),
-            RuntimeFrame::Pong => {}
+            RuntimeFrame::Pong | RuntimeFrame::Steered { .. } | RuntimeFrame::Interrupted => {}
         }
     }
 }
@@ -788,13 +972,14 @@ fn run_role_runtime_host(spec: &RoleRuntimeSpec) -> Result<(), String> {
 
     let my_uid = rustix::process::geteuid();
     let idle_limit = Duration::from_secs(spec.idle_secs.clamp(30, 3600));
-    let mut last_activity = Instant::now();
+    let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let active_run = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let last_activity = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
 
     // Watch our inherited stdin keepalive pipe: EOF means the Engine process exited
     // (even via SIGKILL) or explicitly dropped this role's PoolEntry.
-    let parent_gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let flag = std::sync::Arc::clone(&parent_gone);
+        let flag = std::sync::Arc::clone(&shutdown_flag);
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin();
             let mut buf = [0u8; 16];
@@ -810,90 +995,402 @@ fn run_role_runtime_host(spec: &RoleRuntimeSpec) -> Result<(), String> {
         });
     }
 
-    loop {
-        if parent_gone.load(std::sync::atomic::Ordering::SeqCst) {
-            break;
-        }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-                match rustix::net::sockopt::get_socket_peercred(&stream) {
-                    Ok(cred) if cred.uid == my_uid => {}
-                    _ => continue,
-                }
-                let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let Ok(req) = serde_json::from_str::<RuntimeRequest>(line.trim()) else {
-                    let _ = send_frame(
-                        &mut stream,
-                        &RuntimeFrame::Error {
-                            message: "invalid role runtime request".to_owned(),
-                        },
-                    );
-                    continue;
-                };
-                // Constant-time per-boot 256-bit cookie verification BEFORE any action
-                // so no same-UID confined agent shell can spoof Ping, Execute, or Shutdown.
-                if !crate::mode::constant_time_eq(
-                    req.cookie().as_bytes(),
-                    spec.auth_cookie.as_bytes(),
-                ) {
-                    let _ = send_frame(
-                        &mut stream,
-                        &RuntimeFrame::Error {
-                            message: "unauthorized role runtime request".to_owned(),
-                        },
-                    );
-                    continue;
-                }
-                match req {
-                    RuntimeRequest::Ping { .. } => {
-                        let _ = send_frame(&mut stream, &RuntimeFrame::Pong);
-                    }
-                    RuntimeRequest::Shutdown { .. } => {
-                        break;
-                    }
-                    RuntimeRequest::Execute {
-                        run_id,
-                        run_dir,
-                        prompt,
-                        timeout_secs,
-                        ledger,
-                        counter,
-                        ..
-                    } => {
-                        host.handle_execute(
-                            &mut stream,
-                            &run_id,
-                            &run_dir,
-                            &prompt,
-                            Duration::from_secs(timeout_secs.max(5)),
-                            &ledger,
-                            &counter,
-                        );
-                        last_activity = Instant::now();
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if last_activity.elapsed() >= idle_limit {
+    run_runtime_socket_loop(
+        listener,
+        &spec.socket,
+        &spec.pid_file,
+        spec.auth_cookie.clone(),
+        my_uid,
+        idle_limit,
+        active_run,
+        last_activity,
+        shutdown_flag,
+        &mut host,
+    );
+    Ok(())
+}
+
+/// Verify same-UID peer credentials and constant-time per-boot 256-bit cookie
+/// before acting on any role runtime request (`Ping`, `Execute`, `Steer`,
+/// `Interrupt`, or `Shutdown`).
+pub fn authorize_runtime_request(
+    peer_uid: u32,
+    expected_uid: u32,
+    supplied_cookie: &str,
+    expected_cookie: &str,
+) -> Result<(), &'static str> {
+    if peer_uid != expected_uid {
+        return Err("peer uid mismatch");
+    }
+    if expected_cookie.is_empty()
+        || !crate::mode::constant_time_eq(supplied_cookie.as_bytes(), expected_cookie.as_bytes())
+    {
+        return Err("unauthorized role runtime request");
+    }
+    Ok(())
+}
+
+trait RuntimeExecutor {
+    #[allow(clippy::too_many_arguments)]
+    fn handle_execute(
+        &mut self,
+        stream: &mut UnixStream,
+        run_id: &str,
+        run_dir: &Path,
+        prompt: &str,
+        timeout: Duration,
+        ledger: &Path,
+        counter: &Path,
+        ctrl_rx: &mpsc::Receiver<ControlTask>,
+    );
+    fn shutdown(&mut self);
+}
+
+impl RuntimeExecutor for RoleRuntimeHost {
+    fn handle_execute(
+        &mut self,
+        stream: &mut UnixStream,
+        run_id: &str,
+        run_dir: &Path,
+        prompt: &str,
+        timeout: Duration,
+        ledger: &Path,
+        counter: &Path,
+        ctrl_rx: &mpsc::Receiver<ControlTask>,
+    ) {
+        RoleRuntimeHost::handle_execute(
+            self, stream, run_id, run_dir, prompt, timeout, ledger, counter, ctrl_rx,
+        );
+    }
+
+    fn shutdown(&mut self) {
+        RoleRuntimeHost::shutdown(self);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_runtime_socket_loop(
+    listener: UnixListener,
+    socket_path: &Path,
+    pid_file: &Path,
+    auth_cookie: String,
+    my_uid: rustix::process::Uid,
+    idle_limit: Duration,
+    active_run: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    last_activity: std::sync::Arc<std::sync::Mutex<Instant>>,
+    shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    executor: &mut dyn RuntimeExecutor,
+) {
+    let (exec_tx, exec_rx) = mpsc::channel::<ExecTask>();
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlTask>();
+    let expected_uid = my_uid.as_raw();
+    let listener_handle = {
+        let flag = std::sync::Arc::clone(&shutdown_flag);
+        let active = std::sync::Arc::clone(&active_run);
+        let activity = std::sync::Arc::clone(&last_activity);
+        let in_flight_ctrl = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            loop {
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                        let peer_uid = match rustix::net::sockopt::get_socket_peercred(&stream) {
+                            Ok(cred) => cred.uid.as_raw(),
+                            Err(_) => continue,
+                        };
+                        if peer_uid != expected_uid {
+                            continue;
+                        }
+                        let Ok(cloned) = stream.try_clone() else {
+                            continue;
+                        };
+                        let mut reader = BufReader::new(cloned);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let Ok(req) = serde_json::from_str::<RuntimeRequest>(line.trim()) else {
+                            let _ = send_frame(
+                                &mut stream,
+                                &RuntimeFrame::Error {
+                                    message: "invalid role runtime request".to_owned(),
+                                },
+                            );
+                            continue;
+                        };
+                        if let Err(msg) = authorize_runtime_request(
+                            peer_uid,
+                            expected_uid,
+                            req.cookie(),
+                            &auth_cookie,
+                        ) {
+                            let _ = send_frame(
+                                &mut stream,
+                                &RuntimeFrame::Error {
+                                    message: msg.to_owned(),
+                                },
+                            );
+                            continue;
+                        }
+                        match req {
+                            RuntimeRequest::Ping { .. } => {
+                                let _ = send_frame(&mut stream, &RuntimeFrame::Pong);
+                            }
+                            RuntimeRequest::Shutdown { .. } => {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let _ = ctrl_tx.send(ControlTask::Shutdown);
+                                break;
+                            }
+                            RuntimeRequest::Execute {
+                                run_id,
+                                run_dir,
+                                prompt,
+                                timeout_secs,
+                                ledger,
+                                counter,
+                                ..
+                            } => {
+                                let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard.is_some() {
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &RuntimeFrame::Error {
+                                            message: "role runtime is already executing a turn"
+                                                .to_owned(),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                *guard = Some(run_id.clone());
+                                drop(guard);
+                                let task = ExecTask {
+                                    stream,
+                                    run_id,
+                                    run_dir,
+                                    prompt,
+                                    timeout: Duration::from_secs(timeout_secs.max(5)),
+                                    ledger,
+                                    counter,
+                                };
+                                if exec_tx.send(task).is_err() {
+                                    let mut guard =
+                                        active.lock().unwrap_or_else(|e| e.into_inner());
+                                    *guard = None;
+                                    break;
+                                }
+                            }
+                            RuntimeRequest::Steer {
+                                run_id,
+                                steer_id,
+                                mode,
+                                source,
+                                text,
+                                ..
+                            } => {
+                                if in_flight_ctrl.load(std::sync::atomic::Ordering::Relaxed) >= 16 {
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &RuntimeFrame::Error {
+                                            message: "too many concurrent steer requests".to_owned(),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                let (reply_tx, reply_rx) = mpsc::channel();
+                                if ctrl_tx
+                                    .send(ControlTask::Steer {
+                                        run_id,
+                                        steer_id,
+                                        mode,
+                                        source,
+                                        text,
+                                        reply: reply_tx,
+                                    })
+                                    .is_err()
+                                {
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &RuntimeFrame::Error {
+                                            message: "role runtime is shutting down".to_owned(),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                let counter = std::sync::Arc::clone(&in_flight_ctrl);
+                                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                std::thread::spawn(move || {
+                                    let frame = match reply_rx.recv_timeout(Duration::from_secs(4)) {
+                                        Ok(Ok(delivery)) => RuntimeFrame::Steered { delivery },
+                                        Ok(Err(message)) => RuntimeFrame::Error { message },
+                                        Err(_) => RuntimeFrame::Error {
+                                            message: "timed out waiting for mid-turn steer"
+                                                .to_owned(),
+                                        },
+                                    };
+                                    let _ = send_frame(&mut stream, &frame);
+                                    counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                });
+                            }
+                            RuntimeRequest::Interrupt { run_id, .. } => {
+                                if in_flight_ctrl.load(std::sync::atomic::Ordering::Relaxed) >= 16 {
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &RuntimeFrame::Error {
+                                            message: "too many concurrent control requests"
+                                                .to_owned(),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                let (reply_tx, reply_rx) = mpsc::channel();
+                                if ctrl_tx
+                                    .send(ControlTask::Interrupt {
+                                        run_id,
+                                        reply: reply_tx,
+                                    })
+                                    .is_err()
+                                {
+                                    let _ = send_frame(
+                                        &mut stream,
+                                        &RuntimeFrame::Error {
+                                            message: "role runtime is shutting down".to_owned(),
+                                        },
+                                    );
+                                    continue;
+                                }
+                                let counter = std::sync::Arc::clone(&in_flight_ctrl);
+                                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                std::thread::spawn(move || {
+                                    let frame = match reply_rx.recv_timeout(Duration::from_secs(4)) {
+                                        Ok(Ok(())) => RuntimeFrame::Interrupted,
+                                        Ok(Err(message)) => RuntimeFrame::Error { message },
+                                        Err(_) => RuntimeFrame::Error {
+                                            message: "timed out waiting for turn interrupt"
+                                                .to_owned(),
+                                        },
+                                    };
+                                    let _ = send_frame(&mut stream, &frame);
+                                    counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                });
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        let idle_now = active.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                            && activity
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .elapsed()
+                                >= idle_limit;
+                        if idle_now {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    Err(_) => {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                }
             }
-            Err(_) => break,
+        })
+    };
+
+    loop {
+        while let Ok(ctrl) = ctrl_rx.try_recv() {
+            match ctrl {
+                ControlTask::Steer { reply, .. } => {
+                    let _ = reply.send(Err("no active turn on role runtime".to_owned()));
+                }
+                ControlTask::Interrupt { reply, .. } => {
+                    let _ = reply.send(Err("no active turn on role runtime".to_owned()));
+                }
+                ControlTask::Shutdown => {
+                    shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        if shutdown_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        match exec_rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(mut task) => {
+                executor.handle_execute(
+                    &mut task.stream,
+                    &task.run_id,
+                    &task.run_dir,
+                    &task.prompt,
+                    task.timeout,
+                    &task.ledger,
+                    &task.counter,
+                    &ctrl_rx,
+                );
+                while let Ok(ctrl) = ctrl_rx.try_recv() {
+                    match ctrl {
+                        ControlTask::Steer { reply, .. } => {
+                            let _ = reply.send(Err("turn already finished".to_owned()));
+                        }
+                        ControlTask::Interrupt { reply, .. } => {
+                            let _ = reply.send(Err("turn already finished".to_owned()));
+                        }
+                        ControlTask::Shutdown => {
+                            shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }
+                *last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+                *active_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    host.shutdown();
-    let _ = fs::remove_file(&spec.socket);
-    let _ = fs::remove_file(&spec.pid_file);
-    Ok(())
+    shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    executor.shutdown();
+    let _ = listener_handle.join();
+    let _ = fs::remove_file(socket_path);
+    let _ = fs::remove_file(pid_file);
+}
+
+struct ExecTask {
+    stream: UnixStream,
+    run_id: String,
+    run_dir: PathBuf,
+    prompt: String,
+    timeout: Duration,
+    ledger: PathBuf,
+    counter: PathBuf,
+}
+
+enum ControlTask {
+    Steer {
+        run_id: String,
+        steer_id: String,
+        mode: String,
+        source: String,
+        text: String,
+        reply: mpsc::Sender<Result<crate::steer::SteerDelivery, String>>,
+    },
+    Interrupt {
+        run_id: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Shutdown,
+}
+
+struct PendingSteerAck {
+    steer_id: String,
+    mode: String,
+    source: String,
+    redacted_text: String,
+    reply: mpsc::Sender<Result<crate::steer::SteerDelivery, String>>,
 }
 
 fn send_frame(stream: &mut UnixStream, frame: &RuntimeFrame) -> bool {
@@ -969,7 +1466,8 @@ trait ResidentDriver {
         timeout: Duration,
         redactor: &Secret,
         stream: &mut UnixStream,
-    ) -> Result<i32, String>;
+        ctrl_rx: &mpsc::Receiver<ControlTask>,
+    ) -> Result<RuntimeTurnOutcome, String>;
     fn shutdown(&mut self);
 }
 
@@ -1207,6 +1705,7 @@ impl RoleRuntimeHost {
         timeout: Duration,
         ledger: &Path,
         counter: &Path,
+        ctrl_rx: &mpsc::Receiver<ControlTask>,
     ) {
         // Strictly validate that `run_dir`, `ledger`, and `counter` live inside this
         // role's authoritative `<state-root>/<agent>/` tree with zero symlink escapes.
@@ -1247,12 +1746,20 @@ impl RoleRuntimeHost {
         }
         let redactor = self.redactor.clone();
         let result = match self.driver.as_mut() {
-            Some(driver) => driver.run_ephemeral_turn(run_id, prompt, timeout, &redactor, stream),
+            Some(driver) => {
+                driver.run_ephemeral_turn(run_id, prompt, timeout, &redactor, stream, ctrl_rx)
+            }
             None => Err("resident harness driver unavailable".to_owned()),
         };
         match result {
-            Ok(exit_code) => {
-                let _ = send_frame(stream, &RuntimeFrame::Done { exit_code });
+            Ok(outcome) => {
+                let _ = send_frame(
+                    stream,
+                    &RuntimeFrame::Done {
+                        exit_code: outcome.exit_code,
+                        interrupted: outcome.interrupted,
+                    },
+                );
             }
             Err(e) => {
                 // Always recycle the resident process after any error/timeout/disconnect
@@ -1410,10 +1917,219 @@ fn validate_run_paths(
 // 1. DeepSeek Harness (`dsh --profile sdk`) Resident Driver
 // ============================================================================
 
+struct DshBridgeConn {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl DshBridgeConn {
+    fn connect_and_handshake(sock_path: &Path, nonce: &str) -> Result<Self, String> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let stream = loop {
+            if sock_path.exists()
+                && let Ok(s) = connect_unix_safe(sock_path)
+            {
+                break s;
+            }
+            if Instant::now() >= deadline {
+                return Err("DSH steer bridge socket did not become ready".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let reader_stream = stream
+            .try_clone()
+            .map_err(|e| format!("DSH steer bridge clone failed: {e}"))?;
+        let mut conn = Self {
+            stream,
+            reader: BufReader::new(reader_stream),
+        };
+        let resp = conn.call(&json!({ "op": "hello", "nonce": nonce }))?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err = resp
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("handshake rejected");
+            return Err(format!("DSH steer bridge handshake failed: {err}"));
+        }
+        Ok(conn)
+    }
+
+    fn call(&mut self, req: &Value) -> Result<Value, String> {
+        writeln!(self.stream, "{req}")
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| format!("DSH steer bridge write failed: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .reader
+            .read_line(&mut line)
+            .map_err(|e| format!("DSH steer bridge read failed: {e}"))?;
+        if n == 0 {
+            return Err("DSH steer bridge closed unexpectedly".to_owned());
+        }
+        serde_json::from_str(line.trim())
+            .map_err(|e| format!("DSH steer bridge invalid JSON: {e}"))
+    }
+}
+
+struct FileRemoveGuard(PathBuf);
+impl Drop for FileRemoveGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+const DSH_STEER_BRIDGE_MJS: &str = r#"import net from "node:net";
+import fs from "node:fs";
+import crypto from "node:crypto";
+
+export const name = "gewu-steer-bridge";
+export const inject = ["agents"];
+
+function makeUserMessage(text) {
+  return {
+    id: `msg_${crypto.randomUUID()}`,
+    role: "user",
+    content: [{ type: "text", text }],
+    createdAt: new Date().toISOString(),
+    source: { kind: "user" },
+  };
+}
+
+function findAgent(agents, sessionId) {
+  const direct = agents.get?.(sessionId);
+  if (direct && String(direct.session?.id ?? "") === sessionId) return direct;
+  if (typeof agents.values === "function") {
+    for (const a of agents.values()) {
+      if (String(a.session?.id ?? "") === sessionId) return a;
+    }
+  }
+  if (typeof agents.list === "function") {
+    for (const a of agents.list()) {
+      if (String(a.session?.id ?? "") === sessionId) return a;
+    }
+  }
+  return direct ?? null;
+}
+
+function timingSafeEq(a, b) {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+export function apply(ctx, config) {
+  const socketPath = config?.socketPath;
+  const noncePath = config?.noncePath;
+  if (!socketPath || !noncePath) return;
+  let expectedNonce = "";
+  try {
+    expectedNonce = fs.readFileSync(noncePath, "utf8").trim();
+  } catch {
+    return;
+  }
+  if (!expectedNonce) return;
+  try { fs.unlinkSync(socketPath); } catch {}
+  let authedConn = null;
+  const pendingConns = new Set();
+  const server = net.createServer((conn) => {
+    if (authedConn) {
+      conn.destroy();
+      return;
+    }
+    pendingConns.add(conn);
+    conn.on("close", () => pendingConns.delete(conn));
+    conn.on("error", () => pendingConns.delete(conn));
+    let buf = "";
+    let authed = false;
+    conn.setEncoding("utf8");
+    conn.on("data", (chunk) => {
+      buf += chunk;
+      while (true) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let req;
+        try {
+          req = JSON.parse(line);
+        } catch {
+          conn.end(JSON.stringify({ ok: false, error: "invalid_json" }) + "\n");
+          return;
+        }
+        if (!authed) {
+          if (authedConn) {
+            conn.destroy();
+            return;
+          }
+          if (req.op !== "hello" || !timingSafeEq(req.nonce ?? "", expectedNonce)) {
+            conn.end(JSON.stringify({ ok: false, error: "unauthorized" }) + "\n");
+            conn.destroy();
+            return;
+          }
+          authed = true;
+          authedConn = conn;
+          pendingConns.delete(conn);
+          for (const other of pendingConns) {
+            try { other.destroy(); } catch {}
+          }
+          pendingConns.clear();
+          // Zero-residue: stop listening and unlink socket before any turn starts.
+          try { server.close(); } catch {}
+          try { fs.unlinkSync(socketPath); } catch {}
+          conn.write(JSON.stringify({ ok: true, status: "ready" }) + "\n");
+          continue;
+        }
+        if (conn !== authedConn) {
+          conn.destroy();
+          return;
+        }
+        let resp;
+        try {
+          const agent = findAgent(ctx.agents, String(req.sessionId ?? ""));
+          if (!agent) {
+            resp = { ok: false, error: "session_not_found" };
+          } else if (req.op === "steer") {
+            if (agent.status === "idle") {
+              resp = { ok: false, error: "agent_idle" };
+            } else {
+              const msg = makeUserMessage(String(req.text ?? ""));
+              agent.steer(msg);
+              resp = { ok: true, op: "steer", status: agent.status, messageId: msg.id };
+            }
+          } else if (req.op === "cancel") {
+            agent.cancel({ kind: "user" }, { keepInbox: false });
+            resp = { ok: true, op: "cancel", status: agent.status };
+          } else {
+            resp = { ok: false, error: "unknown_op" };
+          }
+        } catch (err) {
+          resp = { ok: false, error: String(err?.message ?? err) };
+        }
+        conn.write(JSON.stringify(resp) + "\n");
+      }
+    });
+  });
+  server.listen(socketPath, () => {
+    try { fs.chmodSync(socketPath, 0o600); } catch {}
+  });
+  ctx.on("dispose", () => {
+    try { authedConn?.destroy(); } catch {}
+    try { server.close(); } catch {}
+    try { fs.unlinkSync(socketPath); } catch {}
+  });
+}
+"#;
+
 struct DshSdkDriver {
     child: Child,
     stdin: ChildStdin,
     rx: mpsc::Receiver<(bool, String)>,
+    bridge: Option<DshBridgeConn>,
+    bridge_error: Option<String>,
     next_id: u64,
 }
 
@@ -1464,6 +2180,41 @@ impl DshSdkDriver {
         if !host.role_mcp_servers.is_empty() {
             overlay.push_str(&role_mcp::render_dsh_overlay_servers(&host.role_mcp_servers));
         }
+        // Zero-residue read-only steer bridge plugin: boots once, authenticates via
+        // one-shot 256-bit nonce, then closes & unlinks both socket and nonce BEFORE
+        // any agent turn starts.
+        let bridge_plugin_path = host.ro_dir.join("gewu-steer-bridge.mjs");
+        crate::mode::write_private_nofollow_under(
+            &host.rt_root,
+            &bridge_plugin_path,
+            DSH_STEER_BRIDGE_MJS.as_bytes(),
+        )
+        .map_err(|e| format!("DSH steer bridge plugin cannot be written: {e}"))?;
+        let bridge_nonce = crate::mode::random_hex_256()
+            .map_err(|e| format!("DSH steer bridge nonce cannot be generated: {e}"))?;
+        let bridge_nonce_path = host.ro_dir.join("dsh-bridge.nonce");
+        crate::mode::write_private_nofollow_under(
+            &host.rt_root,
+            &bridge_nonce_path,
+            bridge_nonce.as_bytes(),
+        )
+        .map_err(|e| format!("DSH steer bridge nonce cannot be written: {e}"))?;
+        let _nonce_guard = FileRemoveGuard(bridge_nonce_path.clone());
+        let bridge_sock_path = dir.join("steer.sock");
+        let _ = fs::remove_file(&bridge_sock_path);
+        let _sock_guard = FileRemoveGuard(bridge_sock_path.clone());
+        overlay.push_str(&format!(
+            "- insert:
+    - id: gewu-steer-bridge
+      name: {}
+      config:
+        socketPath: {}
+        noncePath: {}
+",
+            yaml_esc(&bridge_plugin_path.display().to_string()),
+            yaml_esc(&bridge_sock_path.display().to_string()),
+            yaml_esc(&bridge_nonce_path.display().to_string()),
+        ));
         // Write overlay.yml into Landlock read-only `ro_dir` (never harness-writable `dir`)
         // and read the model key strictly from supervisor memory (never back from disk).
         let overlay_path = host.ro_dir.join("dsh-overlay.yml");
@@ -1507,9 +2258,11 @@ impl DshSdkDriver {
             child,
             stdin,
             rx,
+            bridge: None,
+            bridge_error: None,
             next_id: 1,
         };
-        // Perform SDK handshake once.
+        // Perform SDK handshake once (boots Cordis plugins including gewu-steer-bridge).
         let init_id = driver.send_rpc(
             "initialize",
             json!({
@@ -1518,7 +2271,26 @@ impl DshSdkDriver {
                 "model": host.spec.model,
             }),
         )?;
-        driver.wait_rpc_response(init_id, Duration::from_secs(20), &mut |_| {})?;
+        let mut boot_stderr = Vec::new();
+        driver.wait_rpc_response(init_id, Duration::from_secs(20), None, &mut |ev| {
+            if let DshWaitEvent::Msg(RpcSideMsg::Stderr(line)) = ev {
+                boot_stderr.push(line.to_owned());
+            }
+        })?;
+        // Connect once to the boot-time bridge socket, complete hello/nonce handshake,
+        // and immediately drop guards so both socket and nonce file are unlinked before
+        // any turn can ever execute.
+        match DshBridgeConn::connect_and_handshake(&bridge_sock_path, &bridge_nonce) {
+            Ok(conn) => driver.bridge = Some(conn),
+            Err(err) => {
+                driver.bridge_error = Some(format!(
+                    "{err} (boot stderr: {})",
+                    boot_stderr.join(" | ")
+                ));
+            }
+        }
+        drop(_nonce_guard);
+        drop(_sock_guard);
         Ok(driver)
     }
 
@@ -1541,15 +2313,21 @@ impl DshSdkDriver {
         &mut self,
         target_id: u64,
         timeout: Duration,
-        on_msg: &mut impl FnMut(RpcSideMsg<'_>),
+        ctrl_rx: Option<&mpsc::Receiver<ControlTask>>,
+        on_event: &mut impl FnMut(DshWaitEvent<'_>),
     ) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
         loop {
+            if let Some(rx) = ctrl_rx {
+                while let Ok(task) = rx.try_recv() {
+                    on_event(DshWaitEvent::Ctrl(&mut self.bridge, task));
+                }
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(format!("DSH SDK request {target_id} timed out"));
             }
-            match self.rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
+            match self.rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
                 Ok((true, line)) => {
                     let Ok(val) = serde_json::from_str::<Value>(&line) else {
                         continue;
@@ -1565,11 +2343,11 @@ impl DshSdkDriver {
                         return Ok(val.get("result").cloned().unwrap_or(Value::Null));
                     }
                     if val.get("method").is_some() {
-                        on_msg(RpcSideMsg::Notification(&val));
+                        on_event(DshWaitEvent::Msg(RpcSideMsg::Notification(&val)));
                     }
                 }
                 Ok((false, line)) => {
-                    on_msg(RpcSideMsg::Stderr(&line));
+                    on_event(DshWaitEvent::Msg(RpcSideMsg::Stderr(&line)));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if !self.is_alive() {
@@ -1589,6 +2367,11 @@ enum RpcSideMsg<'a> {
     Stderr(&'a str),
 }
 
+enum DshWaitEvent<'a> {
+    Msg(RpcSideMsg<'a>),
+    Ctrl(&'a mut Option<DshBridgeConn>, ControlTask),
+}
+
 impl ResidentDriver for DshSdkDriver {
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -1601,8 +2384,10 @@ impl ResidentDriver for DshSdkDriver {
         timeout: Duration,
         redactor: &Secret,
         stream: &mut UnixStream,
-    ) -> Result<i32, String> {
+        ctrl_rx: &mpsc::Receiver<ControlTask>,
+    ) -> Result<RuntimeTurnOutcome, String> {
         let mut saw_terminal_error = false;
+        let mut was_interrupted = false;
         let mut client_broken = false;
         let session_id = run_id.to_owned();
 
@@ -1614,12 +2399,12 @@ impl ResidentDriver for DshSdkDriver {
             }),
         )?;
 
-        let handle = |msg: RpcSideMsg<'_>,
-                      session_id: &str,
-                      redactor: &Secret,
-                      stream: &mut UnixStream,
-                      client_broken: &mut bool,
-                      saw_terminal_error: &mut bool| match msg {
+        let handle_msg = |msg: RpcSideMsg<'_>,
+                          session_id: &str,
+                          redactor: &Secret,
+                          stream: &mut UnixStream,
+                          client_broken: &mut bool,
+                          saw_terminal_error: &mut bool| match msg {
             RpcSideMsg::Notification(val) => {
                 for mapped in translate_dsh_sdk_notification(val, session_id) {
                     if mapped.get("type").and_then(Value::as_str) == Some("status")
@@ -1647,18 +2432,122 @@ impl ResidentDriver for DshSdkDriver {
             }
         };
 
+        let bridge_error = self.bridge_error.clone();
+        let handle_ctrl = |bridge: &mut Option<DshBridgeConn>,
+                           task: ControlTask,
+                           session_id: &str,
+                           redactor: &Secret,
+                           stream: &mut UnixStream,
+                           was_interrupted: &mut bool,
+                           client_broken: &mut bool| match task {
+            ControlTask::Steer {
+                run_id: req_run,
+                steer_id,
+                mode,
+                source,
+                text,
+                reply,
+            } => {
+                if !req_run.is_empty() && req_run != session_id {
+                    let _ = reply.send(Err("run_id mismatch: turn already changed".to_owned()));
+                    return;
+                }
+                let Some(conn) = bridge.as_mut() else {
+                    let _ = reply.send(Err(format!("DSH mid-turn steer bridge is unavailable: {}", bridge_error.as_deref().unwrap_or("unknown"))));
+                    return;
+                };
+                let formatted = crate::steer::format_mid_turn_steer(&steer_id, &text, Some(redactor));
+                match conn.call(&json!({
+                    "op": "steer",
+                    "sessionId": session_id,
+                    "text": formatted,
+                })) {
+                    Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        let redacted_text = redactor.redact(&text);
+                        if !send_frame(
+                            stream,
+                            &RuntimeFrame::SteerApplied {
+                                steer_id,
+                                mode,
+                                source,
+                                text: redacted_text,
+                            },
+                        ) {
+                            *client_broken = true;
+                        }
+                        let _ = reply.send(Ok(crate::steer::SteerDelivery::InjectedMidTurn));
+                    }
+                    Ok(resp) => {
+                        let err = resp
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("DSH steer refused");
+                        let _ = reply.send(Err(err.to_owned()));
+                    }
+                    Err(e) => {
+                        *bridge = None;
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            ControlTask::Interrupt {
+                run_id: req_run,
+                reply,
+            } => {
+                if !req_run.is_empty() && req_run != session_id {
+                    let _ = reply.send(Err("run_id mismatch: turn already changed".to_owned()));
+                    return;
+                }
+                let Some(conn) = bridge.as_mut() else {
+                    let _ = reply.send(Err("DSH cancel bridge is unavailable".to_owned()));
+                    return;
+                };
+                match conn.call(&json!({
+                    "op": "cancel",
+                    "sessionId": session_id,
+                })) {
+                    Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        *was_interrupted = true;
+                        let _ = reply.send(Ok(()));
+                    }
+                    Ok(resp) => {
+                        let err = resp
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("DSH cancel refused");
+                        let _ = reply.send(Err(err.to_owned()));
+                    }
+                    Err(e) => {
+                        *bridge = None;
+                        let _ = reply.send(Err(e));
+                    }
+                }
+            }
+            ControlTask::Shutdown => {}
+        };
+
         self.wait_rpc_response(
             prompt_id,
             timeout.min(Duration::from_secs(30)),
-            &mut |msg| {
-                handle(
+            Some(ctrl_rx),
+            &mut |ev| match ev {
+                DshWaitEvent::Msg(msg) => handle_msg(
                     msg,
                     &session_id,
                     redactor,
                     stream,
                     &mut client_broken,
                     &mut saw_terminal_error,
-                )
+                ),
+                DshWaitEvent::Ctrl(bridge, task) => handle_ctrl(
+                    bridge,
+                    task,
+                    &session_id,
+                    redactor,
+                    stream,
+                    &mut was_interrupted,
+                    &mut client_broken,
+                ),
             },
         )?;
         if client_broken {
@@ -1666,20 +2555,43 @@ impl ResidentDriver for DshSdkDriver {
         }
 
         let wait_id = self.send_rpc("session/wait", json!({ "sessionId": session_id }))?;
-        self.wait_rpc_response(wait_id, timeout, &mut |msg| {
-            handle(
-                msg,
-                &session_id,
-                redactor,
-                stream,
-                &mut client_broken,
-                &mut saw_terminal_error,
-            )
-        })?;
+        self.wait_rpc_response(
+            wait_id,
+            timeout,
+            Some(ctrl_rx),
+            &mut |ev| match ev {
+                DshWaitEvent::Msg(msg) => handle_msg(
+                    msg,
+                    &session_id,
+                    redactor,
+                    stream,
+                    &mut client_broken,
+                    &mut saw_terminal_error,
+                ),
+                DshWaitEvent::Ctrl(bridge, task) => handle_ctrl(
+                    bridge,
+                    task,
+                    &session_id,
+                    redactor,
+                    stream,
+                    &mut was_interrupted,
+                    &mut client_broken,
+                ),
+            },
+        )?;
         if client_broken {
             return Err("client disconnected during DSH wait".to_owned());
         }
-        Ok(if saw_terminal_error { 1 } else { 0 })
+        if was_interrupted {
+            return Ok(RuntimeTurnOutcome {
+                exit_code: 0,
+                interrupted: true,
+            });
+        }
+        Ok(RuntimeTurnOutcome {
+            exit_code: if saw_terminal_error { 1 } else { 0 },
+            interrupted: false,
+        })
     }
 
     fn shutdown(&mut self) {
@@ -1929,7 +2841,8 @@ impl ResidentDriver for PiRpcDriver {
         timeout: Duration,
         redactor: &Secret,
         stream: &mut UnixStream,
-    ) -> Result<i32, String> {
+        ctrl_rx: &mpsc::Receiver<ControlTask>,
+    ) -> Result<RuntimeTurnOutcome, String> {
         let deadline = Instant::now() + timeout;
         // 1. Reset to a completely fresh ephemeral session before every wakeup.
         let new_id = format!("new-{run_id}");
@@ -1943,7 +2856,7 @@ impl ResidentDriver for PiRpcDriver {
             if rem.is_zero() {
                 return Err("Pi RPC new_session timed out".to_owned());
             }
-            match self.rx.recv_timeout(rem.min(Duration::from_millis(200))) {
+            match self.rx.recv_timeout(rem.min(Duration::from_millis(50))) {
                 Ok((true, line)) => {
                     let Ok(val) = serde_json::from_str::<Value>(&line) else {
                         continue;
@@ -1989,33 +2902,177 @@ impl ResidentDriver for PiRpcDriver {
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("Pi RPC prompt write failed: {e}"))?;
 
+        let mut pending_steers: HashMap<String, PendingSteerAck> = HashMap::new();
+        let mut pending_interrupt: Option<(String, mpsc::Sender<Result<(), String>>)> = None;
+        let mut steer_seq: u64 = 0;
+        let mut was_interrupted = false;
+        let mut interrupt_deadline: Option<Instant> = None;
+
         loop {
+            while let Ok(task) = ctrl_rx.try_recv() {
+                match task {
+                    ControlTask::Steer {
+                        run_id: req_run,
+                        steer_id,
+                        mode,
+                        source,
+                        text,
+                        reply,
+                    } => {
+                        if !req_run.is_empty() && req_run != run_id {
+                            let _ =
+                                reply.send(Err("run_id mismatch: turn already changed".to_owned()));
+                            continue;
+                        }
+                        steer_seq += 1;
+                        let rpc_id = format!("steer-{run_id}-{steer_seq}");
+                        let formatted =
+                            crate::steer::format_mid_turn_steer(&steer_id, &text, Some(redactor));
+                        let cmd = json!({
+                            "id": rpc_id,
+                            "type": "steer",
+                            "message": formatted,
+                        });
+                        if let Err(e) =
+                            writeln!(self.stdin, "{cmd}").and_then(|()| self.stdin.flush())
+                        {
+                            let _ = reply.send(Err(format!("Pi RPC steer write failed: {e}")));
+                        } else {
+                            pending_steers.insert(
+                                rpc_id,
+                                PendingSteerAck {
+                                    steer_id,
+                                    mode,
+                                    source,
+                                    redacted_text: redactor.redact(&text),
+                                    reply,
+                                },
+                            );
+                        }
+                    }
+                    ControlTask::Interrupt {
+                        run_id: req_run,
+                        reply,
+                    } => {
+                        if !req_run.is_empty() && req_run != run_id {
+                            let _ =
+                                reply.send(Err("run_id mismatch: turn already changed".to_owned()));
+                            continue;
+                        }
+                        steer_seq += 1;
+                        let clear_cmd = json!({
+                            "id": format!("clear-{run_id}-{steer_seq}"),
+                            "type": "clear_queue",
+                        });
+                        let abort_id = format!("abort-{run_id}-{steer_seq}");
+                        let abort_cmd = json!({
+                            "id": abort_id,
+                            "type": "abort",
+                        });
+                        let res = writeln!(self.stdin, "{clear_cmd}")
+                            .and_then(|()| writeln!(self.stdin, "{abort_cmd}"))
+                            .and_then(|()| self.stdin.flush());
+                        match res {
+                            Ok(()) => {
+                                if let Some((_, prev)) = pending_interrupt.replace((abort_id, reply)) {
+                                    let _ = prev.send(Err("superseded by a newer interrupt request".to_owned()));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(format!("Pi RPC abort write failed: {e}")));
+                            }
+                        }
+                    }
+                    ControlTask::Shutdown => {}
+                }
+            }
+            if let Some(id_dl) = interrupt_deadline
+                && Instant::now() >= id_dl
+            {
+                return Err("Pi RPC did not settle after abort".to_owned());
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err("Pi RPC turn timed out".to_owned());
             }
-            match self.rx.recv_timeout(rem.min(Duration::from_millis(200))) {
+            match self.rx.recv_timeout(rem.min(Duration::from_millis(50))) {
                 Ok((true, line)) => {
                     let Ok(val) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
-                    if val.get("type").and_then(Value::as_str) == Some("response")
-                        && val.get("id").and_then(Value::as_str) == Some(prompt_id.as_str())
-                    {
-                        if val.get("success").and_then(Value::as_bool) != Some(true) {
-                            let err = val
-                                .get("error")
+                    if val.get("type").and_then(Value::as_str) == Some("response") {
+                        let resp_id = val.get("id").and_then(Value::as_str).unwrap_or_default();
+                        if resp_id == prompt_id.as_str() {
+                            if val.get("success").and_then(Value::as_bool) != Some(true) {
+                                let err = val
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("prompt rejected");
+                                return Err(format!("Pi RPC prompt failed: {err}"));
+                            }
+                            if val
+                                .get("data")
+                                .and_then(|d| d.get("disposition"))
                                 .and_then(Value::as_str)
-                                .unwrap_or("prompt rejected");
-                            return Err(format!("Pi RPC prompt failed: {err}"));
+                                == Some("handled")
+                            {
+                                for (_, pending) in pending_steers.drain() {
+                                    let _ = pending.reply.send(Err(
+                                        "Pi turn settled before steer was acknowledged".to_owned(),
+                                    ));
+                                }
+                                if let Some((_, reply)) = pending_interrupt.take() {
+                                    let _ = reply.send(Err(
+                                        "Pi turn settled before abort was acknowledged".to_owned(),
+                                    ));
+                                }
+                                return Ok(RuntimeTurnOutcome {
+                                    exit_code: 0,
+                                    interrupted: was_interrupted,
+                                });
+                            }
+                            continue;
                         }
-                        if val
-                            .get("data")
-                            .and_then(|d| d.get("disposition"))
-                            .and_then(Value::as_str)
-                            == Some("handled")
+                        if pending_interrupt
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == resp_id)
+                            && let Some((_, reply)) = pending_interrupt.take()
                         {
-                            return Ok(0);
+                            if val.get("success").and_then(Value::as_bool) == Some(true) {
+                                was_interrupted = true;
+                                interrupt_deadline = Some(Instant::now() + Duration::from_secs(6));
+                                let _ = reply.send(Ok(()));
+                            } else {
+                                let err = val
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Pi abort rejected");
+                                let _ = reply.send(Err(err.to_owned()));
+                            }
+                            continue;
+                        }
+                        if let Some(pending) = pending_steers.remove(resp_id) {
+                            if val.get("success").and_then(Value::as_bool) == Some(true) {
+                                let _ = send_frame(
+                                    stream,
+                                    &RuntimeFrame::SteerApplied {
+                                        steer_id: pending.steer_id,
+                                        mode: pending.mode,
+                                        source: pending.source,
+                                        text: pending.redacted_text,
+                                    },
+                                );
+                                let _ = pending
+                                    .reply
+                                    .send(Ok(crate::steer::SteerDelivery::InjectedMidTurn));
+                            } else {
+                                let err = val
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Pi steer rejected");
+                                let _ = pending.reply.send(Err(err.to_owned()));
+                            }
+                            continue;
                         }
                         continue;
                     }
@@ -2026,7 +3083,20 @@ impl ResidentDriver for PiRpcDriver {
                         return Err("client disconnected during Pi turn".to_owned());
                     }
                     if is_settled {
-                        return Ok(0);
+                        for (_, pending) in pending_steers.drain() {
+                            let _ = pending.reply.send(Err(
+                                "Pi turn settled before steer was acknowledged".to_owned(),
+                            ));
+                        }
+                        if let Some((_, reply)) = pending_interrupt.take() {
+                            let _ = reply.send(Err(
+                                "Pi turn settled before abort was acknowledged".to_owned(),
+                            ));
+                        }
+                        return Ok(RuntimeTurnOutcome {
+                            exit_code: 0,
+                            interrupted: was_interrupted,
+                        });
                     }
                 }
                 Ok((false, line)) => {
@@ -2259,12 +3329,13 @@ impl ResidentDriver for CodexAppServerDriver {
 
     fn run_ephemeral_turn(
         &mut self,
-        _run_id: &str,
+        run_id: &str,
         prompt: &str,
         timeout: Duration,
         redactor: &Secret,
         stream: &mut UnixStream,
-    ) -> Result<i32, String> {
+        ctrl_rx: &mpsc::Receiver<ControlTask>,
+    ) -> Result<RuntimeTurnOutcome, String> {
         let deadline = Instant::now() + timeout;
         let thread_start_id = self.send_rpc(
             "thread/start",
@@ -2305,15 +3376,42 @@ impl ResidentDriver for CodexAppServerDriver {
             }),
         )?;
 
+        let mut turn_id: Option<String> = None;
         let mut turn_done: Option<i32> = None;
+        let mut was_interrupted = false;
         let mut client_broken = false;
         let handle = |msg: RpcSideMsg<'_>,
                       thread_id: &str,
                       redactor: &Secret,
                       stream: &mut UnixStream,
+                      turn_id: &mut Option<String>,
                       turn_done: &mut Option<i32>,
+                      was_interrupted: bool,
                       client_broken: &mut bool| match msg {
             RpcSideMsg::Notification(val) => {
+                if turn_id.is_none()
+                    && val.get("method").and_then(Value::as_str) == Some("turn/started")
+                    && let Some(tid) = val
+                        .get("params")
+                        .and_then(|p| p.get("turn"))
+                        .and_then(|t| t.get("id"))
+                        .and_then(Value::as_str)
+                {
+                    *turn_id = Some(tid.to_owned());
+                }
+                // Recognize intentional operator redirect interrupt cleanly without emitting turn.failed.
+                if was_interrupted
+                    && val.get("method").and_then(Value::as_str) == Some("turn/completed")
+                    && val
+                        .get("params")
+                        .and_then(|p| p.get("turn"))
+                        .and_then(|t| t.get("status"))
+                        .and_then(Value::as_str)
+                        == Some("interrupted")
+                {
+                    *turn_done = Some(0);
+                    return;
+                }
                 for mapped in translate_codex_v2_notification(val, thread_id) {
                     match mapped.get("type").and_then(Value::as_str) {
                         Some("turn.completed") => *turn_done = Some(0),
@@ -2336,34 +3434,183 @@ impl ResidentDriver for CodexAppServerDriver {
             }
         };
 
-        self.wait_rpc(turn_start_id, Duration::from_secs(20), &mut |msg| {
+        let turn_res = self.wait_rpc(turn_start_id, Duration::from_secs(20), &mut |msg| {
             handle(
                 msg,
                 &thread_id,
                 redactor,
                 stream,
+                &mut turn_id,
                 &mut turn_done,
+                was_interrupted,
                 &mut client_broken,
             )
         })?;
+        if turn_id.is_none() {
+            turn_id = turn_res
+                .get("turn")
+                .and_then(|t| t.get("id"))
+                .or_else(|| turn_res.get("turnId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+
+        let mut pending_steers: HashMap<u64, PendingSteerAck> = HashMap::new();
+        let mut pending_interrupt: Option<(u64, mpsc::Sender<Result<(), String>>)> = None;
+        let mut interrupt_deadline: Option<Instant> = None;
 
         while turn_done.is_none() && !client_broken {
+            while let Ok(task) = ctrl_rx.try_recv() {
+                match task {
+                    ControlTask::Steer {
+                        run_id: req_run,
+                        steer_id,
+                        mode,
+                        source,
+                        text,
+                        reply,
+                    } => {
+                        if !req_run.is_empty() && req_run != run_id {
+                            let _ =
+                                reply.send(Err("run_id mismatch: turn already changed".to_owned()));
+                            continue;
+                        }
+                        let Some(tid) = turn_id.clone() else {
+                            let _ = reply.send(Err("Codex turn id not yet active".to_owned()));
+                            continue;
+                        };
+                        let formatted =
+                            crate::steer::format_mid_turn_steer(&steer_id, &text, Some(redactor));
+                        match self.send_rpc(
+                            "turn/steer",
+                            json!({
+                                "threadId": thread_id,
+                                "expectedTurnId": tid,
+                                "input": [{ "type": "text", "text": formatted }],
+                            }),
+                        ) {
+                            Ok(rpc_id) => {
+                                pending_steers.insert(
+                                    rpc_id,
+                                    PendingSteerAck {
+                                        steer_id,
+                                        mode,
+                                        source,
+                                        redacted_text: redactor.redact(&text),
+                                        reply,
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                        }
+                    }
+                    ControlTask::Interrupt {
+                        run_id: req_run,
+                        reply,
+                    } => {
+                        if !req_run.is_empty() && req_run != run_id {
+                            let _ =
+                                reply.send(Err("run_id mismatch: turn already changed".to_owned()));
+                            continue;
+                        }
+                        let Some(tid) = turn_id.clone() else {
+                            let _ = reply.send(Err("Codex turn id not yet active".to_owned()));
+                            continue;
+                        };
+                        match self.send_rpc(
+                            "turn/interrupt",
+                            json!({
+                                "threadId": thread_id,
+                                "turnId": tid,
+                            }),
+                        ) {
+                            Ok(rpc_id) => {
+                                if let Some((_, prev)) = pending_interrupt.replace((rpc_id, reply)) {
+                                    let _ = prev.send(Err("superseded by a newer interrupt request".to_owned()));
+                                }
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                            }
+                        }
+                    }
+                    ControlTask::Shutdown => {}
+                }
+            }
+            if let Some(id_dl) = interrupt_deadline
+                && Instant::now() >= id_dl
+            {
+                let _ = self.send_rpc("thread/unsubscribe", json!({ "threadId": thread_id }));
+                return Err("Codex app-server did not complete after turn/interrupt".to_owned());
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 let _ = self.send_rpc("thread/unsubscribe", json!({ "threadId": thread_id }));
                 return Err("Codex app-server turn timed out".to_owned());
             }
-            match self.rx.recv_timeout(rem.min(Duration::from_millis(200))) {
+            match self.rx.recv_timeout(rem.min(Duration::from_millis(50))) {
                 Ok((true, line)) => {
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                        handle(
-                            RpcSideMsg::Notification(&val),
-                            &thread_id,
-                            redactor,
-                            stream,
-                            &mut turn_done,
-                            &mut client_broken,
-                        );
+                        if let Some(rpc_id) = val.get("id").and_then(Value::as_u64)
+                            && pending_interrupt
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == rpc_id)
+                            && let Some((_, reply)) = pending_interrupt.take()
+                        {
+                            if let Some(err) = val.get("error") {
+                                let msg = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Codex turn/interrupt refused");
+                                let _ = reply.send(Err(msg.to_owned()));
+                            } else {
+                                was_interrupted = true;
+                                interrupt_deadline = Some(Instant::now() + Duration::from_secs(6));
+                                let _ = reply.send(Ok(()));
+                            }
+                            continue;
+                        }
+                        if let Some(rpc_id) = val.get("id").and_then(Value::as_u64)
+                            && let Some(pending) = pending_steers.remove(&rpc_id)
+                        {
+                            if let Some(err) = val.get("error") {
+                                let msg = err
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Codex turn/steer refused");
+                                let _ = pending.reply.send(Err(msg.to_owned()));
+                            } else {
+                                if !send_frame(
+                                    stream,
+                                    &RuntimeFrame::SteerApplied {
+                                        steer_id: pending.steer_id,
+                                        mode: pending.mode,
+                                        source: pending.source,
+                                        text: pending.redacted_text,
+                                    },
+                                ) {
+                                    client_broken = true;
+                                }
+                                let _ = pending
+                                    .reply
+                                    .send(Ok(crate::steer::SteerDelivery::InjectedMidTurn));
+                            }
+                            continue;
+                        }
+                        if val.get("method").is_some() {
+                            handle(
+                                RpcSideMsg::Notification(&val),
+                                &thread_id,
+                                redactor,
+                                stream,
+                                &mut turn_id,
+                                &mut turn_done,
+                                was_interrupted,
+                                &mut client_broken,
+                            );
+                        }
                     }
                 }
                 Ok((false, line)) => {
@@ -2372,7 +3619,9 @@ impl ResidentDriver for CodexAppServerDriver {
                         &thread_id,
                         redactor,
                         stream,
+                        &mut turn_id,
                         &mut turn_done,
+                        was_interrupted,
                         &mut client_broken,
                     );
                 }
@@ -2387,12 +3636,25 @@ impl ResidentDriver for CodexAppServerDriver {
             }
         }
 
+        for (_, pending) in pending_steers.drain() {
+            let _ = pending
+                .reply
+                .send(Err("Codex turn ended before steer was acknowledged".to_owned()));
+        }
+        if let Some((_, reply)) = pending_interrupt.take() {
+            let _ = reply.send(Err(
+                "Codex turn ended before turn/interrupt was acknowledged".to_owned(),
+            ));
+        }
         // Release ephemeral thread resources cleanly.
         let _ = self.send_rpc("thread/unsubscribe", json!({ "threadId": thread_id }));
         if client_broken {
             return Err("client disconnected during Codex turn".to_owned());
         }
-        Ok(turn_done.unwrap_or(1))
+        Ok(RuntimeTurnOutcome {
+            exit_code: turn_done.unwrap_or(1),
+            interrupted: was_interrupted,
+        })
     }
 
     fn shutdown(&mut self) {
@@ -2728,6 +3990,46 @@ impl OpencodeServeDriver {
     }
 }
 
+impl OpencodeServeDriver {
+    fn resolve_session_id(&self, cached: &mut Option<String>, run_id: &str) -> Option<String> {
+        if let Some(sid) = cached.as_ref() {
+            return Some(sid.clone());
+        }
+        let target_title = format!("gewu-{run_id}");
+        let http = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let resp = http
+            .get(format!("{}/api/session", self.url))
+            .header("Authorization", &self.auth)
+            .call()
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.into_body().read_to_string().ok()?;
+        let val: Value = serde_json::from_str(&body).ok()?;
+        let items = val
+            .as_array()
+            .or_else(|| val.get("sessions").and_then(Value::as_array))
+            .or_else(|| val.get("data").and_then(Value::as_array))?;
+        for item in items {
+            if item.get("title").and_then(Value::as_str) == Some(target_title.as_str())
+                && let Some(id) = item
+                    .get("id")
+                    .or_else(|| item.get("sessionID"))
+                    .and_then(Value::as_str)
+            {
+                *cached = Some(id.to_owned());
+                return Some(id.to_owned());
+            }
+        }
+        None
+    }
+}
+
 impl ResidentDriver for OpencodeServeDriver {
     fn is_alive(&mut self) -> bool {
         matches!(self.server.try_wait(), Ok(None))
@@ -2740,7 +4042,8 @@ impl ResidentDriver for OpencodeServeDriver {
         timeout: Duration,
         redactor: &Secret,
         stream: &mut UnixStream,
-    ) -> Result<i32, String> {
+        ctrl_rx: &mpsc::Receiver<ControlTask>,
+    ) -> Result<RuntimeTurnOutcome, String> {
         let args = vec![
             "run".to_owned(),
             "--server".to_owned(),
@@ -2818,6 +4121,14 @@ impl ResidentDriver for OpencodeServeDriver {
         let rx = spawn_stdio_readers(&mut child);
         let deadline = Instant::now() + timeout;
         let mut session_id: Option<String> = None;
+        let mut was_interrupted = false;
+        let mut interrupt_deadline: Option<Instant> = None;
+        let http = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(3)))
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
         let exit_code = loop {
             while let Ok((is_stdout, line)) = rx.try_recv() {
                 if is_stdout {
@@ -2843,6 +4154,138 @@ impl ResidentDriver for OpencodeServeDriver {
                     }
                 }
             }
+            while let Ok(task) = ctrl_rx.try_recv() {
+                match task {
+                    ControlTask::Steer {
+                        run_id: req_run,
+                        steer_id,
+                        mode,
+                        source,
+                        text,
+                        reply,
+                    } => {
+                        if !req_run.is_empty() && req_run != run_id {
+                            let _ =
+                                reply.send(Err("run_id mismatch: turn already changed".to_owned()));
+                            continue;
+                        }
+                        let Some(sid) = self.resolve_session_id(&mut session_id, run_id) else {
+                            let _ = reply
+                                .send(Err("OpenCode session is not ready for steering yet".to_owned()));
+                            continue;
+                        };
+                        let formatted =
+                            crate::steer::format_mid_turn_steer(&steer_id, &text, Some(redactor));
+                        let payload = json!({
+                            "text": formatted,
+                            "delivery": "steer",
+                        });
+                        match http
+                            .post(format!("{}/api/session/{sid}/prompt", self.url))
+                            .header("Authorization", &self.auth)
+                            .header("Content-Type", "application/json")
+                            .send(serde_json::to_vec(&payload).expect("json"))
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                let redacted_text = redactor.redact(&text);
+                                let _ = send_frame(
+                                    stream,
+                                    &RuntimeFrame::SteerApplied {
+                                        steer_id,
+                                        mode,
+                                        source,
+                                        text: redacted_text,
+                                    },
+                                );
+                                let _ =
+                                    reply.send(Ok(crate::steer::SteerDelivery::InjectedMidTurn));
+                            }
+                            Ok(resp) => {
+                                let _ = reply.send(Err(format!(
+                                    "OpenCode steer failed (HTTP {})",
+                                    resp.status()
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err(format!("OpenCode steer failed: {e}")));
+                            }
+                        }
+                    }
+                    ControlTask::Interrupt {
+                        run_id: req_run,
+                        reply,
+                    } => {
+                        if !req_run.is_empty() && req_run != run_id {
+                            let _ =
+                                reply.send(Err("run_id mismatch: turn already changed".to_owned()));
+                            continue;
+                        }
+                        let resolve_deadline = Instant::now() + Duration::from_millis(400);
+                        let mut resolved = self.resolve_session_id(&mut session_id, run_id);
+                        while resolved.is_none() && Instant::now() < resolve_deadline {
+                            while let Ok((is_stdout, line)) = rx.try_recv() {
+                                if is_stdout
+                                    && session_id.is_none()
+                                    && let Ok(val) = serde_json::from_str::<Value>(&line)
+                                    && let Some(sid) = val
+                                        .get("sessionID")
+                                        .or_else(|| val.get("sessionId"))
+                                        .and_then(Value::as_str)
+                                {
+                                    session_id = Some(sid.to_owned());
+                                }
+                                let cleaned = redactor.redact(&line);
+                                if is_stdout {
+                                    let _ = send_frame(stream, &RuntimeFrame::Event { line: cleaned });
+                                } else if !cleaned.trim().is_empty() {
+                                    let _ = send_frame(stream, &RuntimeFrame::Stderr { line: cleaned });
+                                }
+                            }
+                            resolved = self.resolve_session_id(&mut session_id, run_id);
+                            if resolved.is_none() {
+                                std::thread::sleep(Duration::from_millis(40));
+                            }
+                        }
+                        if let Some(sid) = resolved {
+                            match http
+                                .post(format!(
+                                    "{}/api/session/{sid}/interrupt?resume=false",
+                                    self.url
+                                ))
+                                .header("Authorization", &self.auth)
+                                .send(&[][..])
+                            {
+                                Ok(resp) if resp.status().is_success() => {
+                                    was_interrupted = true;
+                                    interrupt_deadline =
+                                        Some(Instant::now() + Duration::from_secs(5));
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Ok(resp) => {
+                                    let _ = reply.send(Err(format!(
+                                        "OpenCode interrupt failed (HTTP {})",
+                                        resp.status()
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ =
+                                        reply.send(Err(format!("OpenCode interrupt failed: {e}")));
+                                }
+                            }
+                        } else {
+                            // Server-side session cannot be observed yet; do NOT claim a clean
+                            // redirect because a server session could still be starting. Kill the
+                            // ephemeral client and return Err so Engine falls back to stop_agent.
+                            let _ = child.kill();
+                            let _ = reply.send(Err(
+                                "OpenCode session id not yet observable; falling back to clean process stop"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                    ControlTask::Shutdown => {}
+                }
+            }
             if let Ok(Some(status)) = child.try_wait() {
                 while let Ok((is_stdout, line)) = rx.recv_timeout(Duration::from_millis(100)) {
                     let cleaned = redactor.redact(&line);
@@ -2854,6 +4297,13 @@ impl ResidentDriver for OpencodeServeDriver {
                 }
                 break status.code().unwrap_or(1);
             }
+            if let Some(id_dl) = interrupt_deadline
+                && Instant::now() >= id_dl
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                break 0;
+            }
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -2864,17 +4314,15 @@ impl ResidentDriver for OpencodeServeDriver {
 
         // Best-effort cleanup of the ephemeral session on the resident OpenCode server.
         if let Some(sid) = session_id {
-            let http = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(3)))
-                .http_status_as_error(false)
-                .build()
-                .new_agent();
             let _ = http
                 .delete(format!("{}/api/session/{sid}", self.url))
                 .header("Authorization", &self.auth)
                 .call();
         }
-        Ok(exit_code)
+        Ok(RuntimeTurnOutcome {
+            exit_code: if was_interrupted { 0 } else { exit_code },
+            interrupted: was_interrupted,
+        })
     }
 
     fn shutdown(&mut self) {
@@ -3324,5 +4772,526 @@ mod tests {
             HarnessPool::recover_stale_runtimes(&root);
             assert_swept(desc_pid, "meta-only tombstone");
         }
+    }
+
+    #[test]
+    fn real_runtime_host_enforces_peercred_cookie_and_handles_duplex_steer_interrupt_shutdown() {
+        let my_uid = rustix::process::geteuid().as_raw();
+        let valid_cookie = crate::mode::random_hex_256().unwrap();
+
+        // 1. Direct production authorization gate checks (wrong UID, empty, forged, valid).
+        assert!(authorize_runtime_request(my_uid.wrapping_add(1), my_uid, &valid_cookie, &valid_cookie).is_err());
+        assert!(authorize_runtime_request(my_uid, my_uid, "", &valid_cookie).is_err());
+        assert!(authorize_runtime_request(my_uid, my_uid, "forged-cookie", &valid_cookie).is_err());
+        assert!(authorize_runtime_request(my_uid, my_uid, &valid_cookie, "").is_err());
+        assert!(authorize_runtime_request(my_uid, my_uid, &valid_cookie, &valid_cookie).is_ok());
+
+        // 2. Boot the REAL production `run_runtime_socket_loop` on a real Unix socket!
+        let root = crate::test_support::short_scratch_root("rt-auth");
+        let sock = root.join("runtime.sock");
+        let pid_file = root.join("runtime.pid");
+        fs::write(&pid_file, "999999\n").unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let (turn_started_tx, turn_started_rx) = mpsc::channel::<()>();
+        struct TestExecutor {
+            started_tx: Option<mpsc::Sender<()>>,
+            steers_seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+            shutdown_called: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl RuntimeExecutor for TestExecutor {
+            fn handle_execute(
+                &mut self,
+                stream: &mut UnixStream,
+                run_id: &str,
+                _run_dir: &Path,
+                _prompt: &str,
+                _timeout: Duration,
+                _ledger: &Path,
+                _counter: &Path,
+                ctrl_rx: &mpsc::Receiver<ControlTask>,
+            ) {
+                if let Some(tx) = self.started_tx.take() {
+                    let _ = tx.send(());
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut interrupted = false;
+                while Instant::now() < deadline {
+                    match ctrl_rx.recv_timeout(Duration::from_millis(20)) {
+                        Ok(ControlTask::Steer {
+                            run_id: req_run,
+                            steer_id,
+                            mode,
+                            source,
+                            text,
+                            reply,
+                        }) => {
+                            assert_eq!(req_run, run_id);
+                            self.steers_seen.lock().unwrap().push(text.clone());
+                            let _ = send_frame(
+                                stream,
+                                &RuntimeFrame::SteerApplied {
+                                    steer_id,
+                                    mode,
+                                    source,
+                                    text,
+                                },
+                            );
+                            let _ = reply.send(Ok(crate::steer::SteerDelivery::InjectedMidTurn));
+                        }
+                        Ok(ControlTask::Interrupt { run_id: req_run, reply }) => {
+                            assert_eq!(req_run, run_id);
+                            interrupted = true;
+                            let _ = reply.send(Ok(()));
+                            break;
+                        }
+                        Ok(ControlTask::Shutdown) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                let _ = send_frame(
+                    stream,
+                    &RuntimeFrame::Done {
+                        exit_code: 0,
+                        interrupted,
+                    },
+                );
+            }
+
+            fn shutdown(&mut self) {
+                self.shutdown_called
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let steers_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shutdown_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host_sock = sock.clone();
+        let host_pid = pid_file.clone();
+        let host_cookie = valid_cookie.clone();
+        let steers_seen_bg = std::sync::Arc::clone(&steers_seen);
+        let shutdown_bg = std::sync::Arc::clone(&shutdown_called);
+        let host_thread = std::thread::spawn(move || {
+            let mut exec = TestExecutor {
+                started_tx: Some(turn_started_tx),
+                steers_seen: steers_seen_bg,
+                shutdown_called: shutdown_bg,
+            };
+            run_runtime_socket_loop(
+                listener,
+                &host_sock,
+                &host_pid,
+                host_cookie,
+                rustix::process::geteuid(),
+                Duration::from_secs(30),
+                std::sync::Arc::new(std::sync::Mutex::new(None)),
+                std::sync::Arc::new(std::sync::Mutex::new(Instant::now())),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &mut exec,
+            );
+        });
+
+        let send_raw = |req: &RuntimeRequest| -> RuntimeFrame {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let line = serde_json::to_string(req).unwrap();
+            writeln!(s, "{line}").unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            BufReader::new(s).read_line(&mut resp).unwrap();
+            serde_json::from_str(resp.trim()).unwrap()
+        };
+
+        // Forged & empty cookies must be rejected on EVERY RuntimeRequest variant.
+        for bad in ["", "forged-cookie-hex"] {
+            for req in [
+                RuntimeRequest::Ping { cookie: bad.to_owned() },
+                RuntimeRequest::Shutdown { cookie: bad.to_owned() },
+                RuntimeRequest::Steer {
+                    cookie: bad.to_owned(),
+                    run_id: "r1".to_owned(),
+                    steer_id: "s1".to_owned(),
+                    mode: "steer".to_owned(),
+                    source: "control_cli".to_owned(),
+                    text: "evil".to_owned(),
+                },
+                RuntimeRequest::Interrupt {
+                    cookie: bad.to_owned(),
+                    run_id: "r1".to_owned(),
+                },
+                RuntimeRequest::Execute {
+                    cookie: bad.to_owned(),
+                    run_id: "r1".to_owned(),
+                    run_dir: root.clone(),
+                    prompt: "evil".to_owned(),
+                    timeout_secs: 5,
+                    ledger: root.join("ledger.jsonl"),
+                    counter: root.join("counter"),
+                },
+            ] {
+                match send_raw(&req) {
+                    RuntimeFrame::Error { message } => {
+                        assert!(message.contains("unauthorized"), "got: {message}");
+                    }
+                    other => panic!("expected unauthorized Error, got {other:?}"),
+                }
+            }
+        }
+        // Forged Shutdown must NOT have stopped the real host.
+        assert!(matches!(
+            send_raw(&RuntimeRequest::Ping {
+                cookie: valid_cookie.clone()
+            }),
+            RuntimeFrame::Pong
+        ));
+
+        // 3. Valid duplex Execute + concurrent Steer + Interrupt on the real host.
+        let exec_sock = sock.clone();
+        let exec_cookie = valid_cookie.clone();
+        let exec_root = root.clone();
+        let exec_thread = std::thread::spawn(move || -> Vec<RuntimeFrame> {
+            let mut s = UnixStream::connect(&exec_sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = RuntimeRequest::Execute {
+                cookie: exec_cookie,
+                run_id: "run-duplex-1".to_owned(),
+                run_dir: exec_root.clone(),
+                prompt: "hello".to_owned(),
+                timeout_secs: 5,
+                ledger: exec_root.join("ledger.jsonl"),
+                counter: exec_root.join("counter"),
+            };
+            writeln!(s, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+            s.flush().unwrap();
+            let mut frames = Vec::new();
+            let mut reader = BufReader::new(s);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let frame: RuntimeFrame = serde_json::from_str(line.trim()).unwrap();
+                let done = matches!(frame, RuntimeFrame::Done { .. });
+                frames.push(frame);
+                if done {
+                    break;
+                }
+            }
+            frames
+        });
+
+        turn_started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn started");
+
+        // Forged Steer/Interrupt during active turn must still be rejected!
+        assert!(steer_on_runtime(
+            &sock,
+            "wrong-cookie",
+            "run-duplex-1",
+            "s-bad",
+            crate::steer::SteerMode::Steer,
+            crate::steer::SteerSource::ControlCli,
+            "nope",
+        )
+        .is_err());
+        assert!(interrupt_on_runtime(&sock, "wrong-cookie", "run-duplex-1").is_err());
+
+        // Valid Steer + Interrupt succeed cleanly!
+        let delivery = steer_on_runtime(
+            &sock,
+            &valid_cookie,
+            "run-duplex-1",
+            "s-good",
+            crate::steer::SteerMode::Steer,
+            crate::steer::SteerSource::ControlCli,
+            "focus on auth",
+        )
+        .expect("valid mid-turn steer");
+        assert_eq!(delivery, crate::steer::SteerDelivery::InjectedMidTurn);
+
+        interrupt_on_runtime(&sock, &valid_cookie, "run-duplex-1")
+            .expect("valid mid-turn interrupt");
+
+        let frames = exec_thread.join().unwrap();
+        assert!(frames.iter().any(|f| matches!(
+            f,
+            RuntimeFrame::SteerApplied { steer_id, text, .. }
+                if steer_id == "s-good" && text == "focus on auth"
+        )));
+        assert!(frames.iter().any(|f| matches!(
+            f,
+            RuntimeFrame::Done {
+                exit_code: 0,
+                interrupted: true
+            }
+        )));
+        assert_eq!(*steers_seen.lock().unwrap(), vec!["focus on auth".to_owned()]);
+
+        // 4. Valid Shutdown tears down host and unlinks socket & pid file.
+        let mut s = UnixStream::connect(&sock).unwrap();
+        writeln!(
+            s,
+            "{}",
+            serde_json::to_string(&RuntimeRequest::Shutdown {
+                cookie: valid_cookie,
+            })
+            .unwrap()
+        )
+        .unwrap();
+        s.flush().unwrap();
+        drop(s);
+        host_thread.join().unwrap();
+        assert!(shutdown_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!sock.exists());
+        assert!(!pid_file.exists());
+    }
+
+    #[test]
+    fn dsh_steer_bridge_destroys_pre_auth_concurrent_connection_on_first_hello() {
+        let Some(node) = Command::new("node").arg("--version").output().ok().filter(|o| o.status.success()).map(|_| "node") else {
+            // Skip only if node is absent in minimal container.
+            return;
+        };
+        let root = crate::test_support::short_scratch_root("dsh-br");
+        let plugin = root.join("gewu-steer-bridge.mjs");
+        fs::write(&plugin, DSH_STEER_BRIDGE_MJS).unwrap();
+        let sock = root.join("steer.sock");
+        let nonce_file = root.join("dsh-bridge.nonce");
+        fs::write(&nonce_file, "nonce-secret-12345\n").unwrap();
+
+        let script = r#"
+import net from "node:net";
+import fs from "node:fs";
+import { apply } from "./gewu-steer-bridge.mjs";
+
+const sock = process.argv[2];
+const nonce = process.argv[3];
+let steers = [];
+let cancels = 0;
+const fakeAgent = {
+  status: "running",
+  steer(msg) { steers.push(msg.content[0].text); },
+  cancel() { cancels += 1; },
+};
+const ctx = {
+  agents: { get: (id) => (id === "sess-1" ? fakeAgent : null) },
+  on() {},
+};
+apply(ctx, { socketPath: sock, noncePath: process.argv[4] });
+
+await new Promise((r) => setTimeout(r, 80));
+
+// Open attacker pre-auth connection FIRST (before legit client authenticates).
+const attacker = net.createConnection(sock);
+let attackerClosed = false;
+let attackerData = "";
+attacker.setEncoding("utf8");
+attacker.on("data", (d) => { attackerData += d; });
+attacker.on("close", () => { attackerClosed = true; });
+await new Promise((r) => attacker.once("connect", r));
+
+// Open legitimate host connection and authenticate with hello.
+const legit = net.createConnection(sock);
+legit.setEncoding("utf8");
+await new Promise((r) => legit.once("connect", r));
+const readLine = (c) => new Promise((resolve, reject) => {
+  let buf = "";
+  const onData = (d) => {
+    buf += d;
+    const nl = buf.indexOf("\n");
+    if (nl >= 0) {
+      c.off("data", onData);
+      resolve(JSON.parse(buf.slice(0, nl)));
+    }
+  };
+  c.on("data", onData);
+  c.once("error", reject);
+});
+
+const helloP = readLine(legit);
+legit.write(JSON.stringify({ op: "hello", nonce }) + "\n");
+const helloResp = await helloP;
+if (!helloResp.ok) throw new Error("legit hello failed");
+
+await new Promise((r) => setTimeout(r, 80));
+if (!attackerClosed) throw new Error("pre-auth attacker socket was NOT destroyed on first hello");
+if (fs.existsSync(sock)) throw new Error("steer.sock still exists after hello");
+
+// Verify attacker cannot write or authenticate anymore, while legit steer+cancel succeed.
+const steerP = readLine(legit);
+legit.write(JSON.stringify({ op: "steer", sessionId: "sess-1", text: "ok-steer" }) + "\n");
+const steerResp = await steerP;
+if (!steerResp.ok || steers[0] !== "ok-steer") throw new Error("legit steer failed");
+
+const cancelP = readLine(legit);
+legit.write(JSON.stringify({ op: "cancel", sessionId: "sess-1" }) + "\n");
+const cancelResp = await cancelP;
+if (!cancelResp.ok || cancels !== 1) throw new Error("legit cancel failed");
+
+legit.destroy();
+process.exit(0);
+"#;
+        let runner = root.join("test-bridge.mjs");
+        fs::write(&runner, script).unwrap();
+        let output = Command::new(&node)
+            .arg(&runner)
+            .arg(&sock)
+            .arg("nonce-secret-12345")
+            .arg(&nonce_file)
+            .current_dir(&root)
+            .env("GEWU_DSH_STEER_SOCK", &sock)
+            .env("GEWU_DSH_STEER_NONCE_FILE", &nonce_file)
+            .output()
+            .expect("node ran bridge test");
+        assert!(
+            output.status.success(),
+            "DSH bridge pre-auth test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn pi_and_codex_interrupt_rejection_returns_err_and_does_not_mark_interrupted() {
+        let Some(python) = Command::new("python3").arg("--version").output().ok().filter(|o| o.status.success()).map(|_| "python3") else {
+            return;
+        };
+        let root = crate::test_support::scratch_root("pi-codex-int-reject");
+        let redactor = Secret::new("secret-token".to_owned());
+
+        // 1. Fake Pi RPC server that rejects `abort` (`success: false`) and settles naturally.
+        let pi_script = root.join("fake_pi.py");
+        fs::write(
+            &pi_script,
+            r#"import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t in ("new_session", "prompt"):
+        print(json.dumps({"type": "response", "id": msg["id"], "success": True}), flush=True)
+    elif t == "clear_queue":
+        print(json.dumps({"type": "response", "id": msg["id"], "success": True}), flush=True)
+    elif t == "abort":
+        print(json.dumps({"type": "response", "id": msg["id"], "success": False, "error": "turn already finishing"}), flush=True)
+        time.sleep(0.05)
+        print(json.dumps({"type": "agent_settled"}), flush=True)
+        break
+"#,
+        )
+        .unwrap();
+        let mut child = Command::new(&python)
+            .arg("-u")
+            .arg(&pi_script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let rx = spawn_stdio_readers(&mut child);
+        let mut driver = PiRpcDriver { child, stdin, rx };
+        let (ctrl_tx, ctrl_rx) = mpsc::channel();
+        let (int_tx, int_rx) = mpsc::channel();
+        ctrl_tx
+            .send(ControlTask::Interrupt {
+                run_id: "pi-r1".to_owned(),
+                reply: int_tx,
+            })
+            .unwrap();
+        let (mut client_stream, _peer) = UnixStream::pair().unwrap();
+        let outcome = driver
+            .run_ephemeral_turn(
+                "pi-r1",
+                "hi",
+                Duration::from_secs(5),
+                &redactor,
+                &mut client_stream,
+                &ctrl_rx,
+            )
+            .expect("Pi turn finishes");
+        assert!(
+            int_rx.recv_timeout(Duration::from_secs(2)).unwrap().is_err(),
+            "rejected Pi abort must reply Err"
+        );
+        assert!(
+            !outcome.interrupted,
+            "rejected Pi abort must NOT mark outcome.interrupted = true"
+        );
+
+        // 2. Fake Codex app-server that rejects `turn/interrupt` with JSON-RPC error and completes naturally.
+        let codex_script = root.join("fake_codex.py");
+        fs::write(
+            &codex_script,
+            r#"import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method == "thread/start":
+        print(json.dumps({"id": rid, "result": {"thread": {"id": "th-1"}}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1"}}}), flush=True)
+    elif method == "turn/interrupt":
+        print(json.dumps({"id": rid, "error": {"code": -32000, "message": "turn already ended"}}), flush=True)
+        time.sleep(0.05)
+        print(json.dumps({"method": "turn/completed", "params": {"threadId": "th-1", "turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
+    elif method == "thread/unsubscribe":
+        print(json.dumps({"id": rid, "result": {}}), flush=True)
+        break
+"#,
+        )
+        .unwrap();
+        let mut child2 = Command::new(&python)
+            .arg("-u")
+            .arg(&codex_script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin2 = child2.stdin.take().unwrap();
+        let rx2 = spawn_stdio_readers(&mut child2);
+        let mut codex = CodexAppServerDriver {
+            child: child2,
+            stdin: stdin2,
+            rx: rx2,
+            next_id: 1,
+            workspace: root.display().to_string(),
+            model: "m".to_owned(),
+            sandbox: "workspace-write".to_owned(),
+        };
+        let (ctrl_tx2, ctrl_rx2) = mpsc::channel();
+        let (int_tx2, int_rx2) = mpsc::channel();
+        ctrl_tx2
+            .send(ControlTask::Interrupt {
+                run_id: "cx-r1".to_owned(),
+                reply: int_tx2,
+            })
+            .unwrap();
+        let (mut client_stream2, _peer2) = UnixStream::pair().unwrap();
+        let outcome2 = codex
+            .run_ephemeral_turn(
+                "cx-r1",
+                "hi",
+                Duration::from_secs(5),
+                &redactor,
+                &mut client_stream2,
+                &ctrl_rx2,
+            )
+            .expect("Codex turn finishes");
+        assert!(
+            int_rx2
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .is_err(),
+            "rejected Codex turn/interrupt must reply Err"
+        );
+        assert!(
+            !outcome2.interrupted,
+            "rejected Codex turn/interrupt must NOT mark outcome.interrupted = true"
+        );
     }
 }

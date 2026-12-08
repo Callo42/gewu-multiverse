@@ -419,7 +419,7 @@ selection and the footer says `1–8 / 20 ↓`.
 The keys are on two lines:
 
 ```
-←→ pick   ⏎ open   s start/stop   + add   − remove
+←→ pick   ⏎ open   s start/stop   g steer   + add   − remove
 f Forgejo   m model   ? help   q quit
 ```
 
@@ -547,10 +547,10 @@ keys.
 
 ```
 Keys
-board    ←→ pick   ⏎ open   s start/stop
+board    ←→ pick   ⏎ open   s start/stop   g steer
          + add     − remove   f Forgejo
          m model   ? help   q quit
-agent    s start/stop   e instruction   l log
+agent    s start/stop   g steer   e instruction   l log
          t transcript   j raw   d remove   esc back
 model    e edit   ↑↓ field   t test   ⏎ next
          ctrl-u clear   esc back
