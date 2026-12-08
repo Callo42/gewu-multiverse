@@ -85,6 +85,9 @@ struct FakeAgent {
     last_result_is_work: bool,
     session_ticks: u32,
     restart_ticks: u32,
+    pending_steers: usize,
+    last_steer_summary: Option<String>,
+    last_steer_at: Option<SystemTime>,
 }
 
 /// The one source of unique scratch roots in this process.
@@ -413,6 +416,9 @@ impl FakeEngine {
             last_result_is_work: false,
             session_ticks: 0,
             restart_ticks: 0,
+            pending_steers: 0,
+            last_steer_summary: None,
+            last_steer_at: None,
         }
     }
 
@@ -527,6 +533,10 @@ impl EngineApi for FakeEngine {
                 active_program: None,
                 next_program: None,
                 codex_sandbox: None,
+                pending_steers: agent.pending_steers,
+                last_steer_summary: agent.last_steer_summary.clone(),
+                last_steer_at: agent.last_steer_at,
+                mid_turn_steer_supported: false,
             })
             .collect();
         BoardView {
@@ -703,6 +713,49 @@ impl EngineApi for FakeEngine {
                     return Err(format!("no agent named {name}"));
                 };
                 Self::stop_agent(agent);
+            }
+            Command::Steer {
+                name,
+                message,
+                mode,
+                wake,
+            } => {
+                let text = crate::steer::validate_and_normalize_text(&message)?;
+                let Some(agent) = self.agents.iter_mut().find(|agent| agent.name == name) else {
+                    return Err(format!("no agent named {name}"));
+                };
+                if agent.desired == Desired::Stopped {
+                    if !wake {
+                        return Err(format!(
+                            "agent `{name}` is stopped; start it first or pass `--wake`"
+                        ));
+                    }
+                    agent.desired = Desired::Started;
+                    agent.session = SessionState::Running {
+                        number: agent.sessions_since_start + 1,
+                        since: SystemTime::now(),
+                    };
+                    agent.pending_steers = agent.pending_steers.saturating_add(1);
+                    agent.last_steer_summary = Some(crate::steer::summarize(&text, 120));
+                    agent.last_steer_at = Some(SystemTime::now());
+                    self.notice = Some(format!("woke {name} with steer"));
+                } else {
+                    if mode != crate::steer::SteerMode::Steer
+                        || !matches!(agent.session, SessionState::Running { .. })
+                    {
+                        agent.pending_steers = agent.pending_steers.saturating_add(1);
+                    }
+                    agent.last_steer_summary = Some(crate::steer::summarize(&text, 120));
+                    agent.last_steer_at = Some(SystemTime::now());
+                    self.notice = Some(format!("steered {name} ({})", mode.as_str()));
+                }
+            }
+            Command::ClearSteers { name } => {
+                let Some(agent) = self.agents.iter_mut().find(|agent| agent.name == name) else {
+                    return Err(format!("no agent named {name}"));
+                };
+                let cleared = std::mem::take(&mut agent.pending_steers);
+                self.notice = Some(format!("cleared {cleared} queued steer(s) for {name}"));
             }
             Command::StartForgejo => self.start_fetching(),
             Command::RevealAdminPassword => self.reveal_pending = true,

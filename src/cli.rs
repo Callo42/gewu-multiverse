@@ -162,6 +162,20 @@ pub struct ControlCli {
     pub stop_on_no_work: bool,
     /// Clear `--stop-on-no-work` so started agents continue polling on `NO_WORK_DELAY`.
     pub keep_running: bool,
+    /// Target role name for `--steer <role>`.
+    pub steer_agent: Option<String>,
+    /// Inline steer message (`--message <text>`).
+    pub steer_message: Option<String>,
+    /// Steer message read from a UTF-8 file (`--message-file <path>`).
+    pub steer_message_file: Option<PathBuf>,
+    /// Steer message read from standard input (`--message-stdin`).
+    pub steer_message_stdin: bool,
+    /// Delivery mode (`steer`, `queue`, or `redirect`).
+    pub steer_mode: Option<String>,
+    /// Explicitly wake a stopped role before queueing the steer (`--wake`).
+    pub wake: bool,
+    /// Clear all pending queued steers for `<role>` (`--clear-steers <role>`).
+    pub clear_steers_agent: Option<String>,
     /// Emit machine-readable JSON on standard output.
     pub json: bool,
 }
@@ -175,6 +189,8 @@ impl ControlCli {
             || self.stop_all
             || self.stop_on_no_work
             || self.keep_running
+            || self.steer_agent.is_some()
+            || self.clear_steers_agent.is_some()
     }
 }
 
@@ -375,9 +391,12 @@ Options:
                     [--runtime-idle-secs <secs>] [--env KEY=VALUE] [--secret-env-file KEY=FILE]
                     [--start-agent <name>] [--stop-agent <name>] [--start-all] [--stop-all]
                     [--test-model]
-    --control     Start or stop agents on a running --headless daemon without
-                  restarting Forgejo:
+    --control     Start, stop, or steer agents on a running --headless daemon
+                  without restarting Forgejo:
                     [--start-agent <name>] [--stop-agent <name>] [--start-all] [--stop-all]
+                    [--steer <role> (--message <text> | --message-file <path> | --message-stdin)
+                     [--mode <steer|queue|redirect>] [--wake]]
+                    [--clear-steers <role>]
                     [--stop-on-no-work | --keep-running] [--control-socket <file>] [--json]
     --status      Print read-only daemon, Forgejo and agent state (--json for JSON).
     --demo        Open the board with the scripted engine, for captures. It
@@ -443,6 +462,13 @@ where
     let mut allow_idle = false;
     let mut stop_on_no_work = false;
     let mut keep_running = false;
+    let mut steer_agent: Option<String> = None;
+    let mut steer_message: Option<String> = None;
+    let mut steer_message_file: Option<PathBuf> = None;
+    let mut steer_message_stdin = false;
+    let mut steer_mode: Option<String> = None;
+    let mut steer_wake = false;
+    let mut clear_steers_agent: Option<String> = None;
 
     let mut cfg = ConfigureCli::default();
     let mut args = raw_args.into_iter();
@@ -461,6 +487,8 @@ where
             "--allow-idle" => allow_idle = true,
             "--stop-on-no-work" => stop_on_no_work = true,
             "--keep-running" => keep_running = true,
+            "--message-stdin" => steer_message_stdin = true,
+            "--wake" => steer_wake = true,
             "--accept-terms" => cfg.accept_terms = true,
             "--api-key-stdin" => cfg.api_key_stdin = true,
             "--add-agent" => cfg.add_agent = true,
@@ -721,6 +749,36 @@ where
             "--stop-agent" => {
                 cfg.stop_agents.push(string_after(&mut args, "--stop-agent")?);
             }
+            "--steer" => {
+                if steer_agent.is_some() {
+                    return Err("--steer was given twice".to_owned());
+                }
+                steer_agent = Some(string_after(&mut args, "--steer")?);
+            }
+            "--message" => {
+                if steer_message.is_some() {
+                    return Err("--message was given twice".to_owned());
+                }
+                steer_message = Some(string_after(&mut args, "--message")?);
+            }
+            "--message-file" => {
+                if steer_message_file.is_some() {
+                    return Err("--message-file was given twice".to_owned());
+                }
+                steer_message_file = Some(file_after(&mut args, "--message-file")?);
+            }
+            "--mode" => {
+                if steer_mode.is_some() {
+                    return Err("--mode was given twice".to_owned());
+                }
+                steer_mode = Some(string_after(&mut args, "--mode")?);
+            }
+            "--clear-steers" => {
+                if clear_steers_agent.is_some() {
+                    return Err("--clear-steers was given twice".to_owned());
+                }
+                clear_steers_agent = Some(string_after(&mut args, "--clear-steers")?);
+            }
             other => {
                 if other.starts_with('-') {
                     let flag_only = other.split_once('=').map(|(flag, _)| flag).unwrap_or(other);
@@ -750,6 +808,13 @@ where
             || allow_idle
             || stop_on_no_work
             || keep_running
+            || steer_agent.is_some()
+            || clear_steers_agent.is_some()
+            || steer_message.is_some()
+            || steer_message_file.is_some()
+            || steer_message_stdin
+            || steer_mode.is_some()
+            || steer_wake
             || run_agent.is_some()
             || cfg.has_action()
             || cfg.agent.is_some()
@@ -776,6 +841,13 @@ where
             || allow_idle
             || stop_on_no_work
             || keep_running
+            || steer_agent.is_some()
+            || clear_steers_agent.is_some()
+            || steer_message.is_some()
+            || steer_message_file.is_some()
+            || steer_message_stdin
+            || steer_mode.is_some()
+            || steer_wake
             || cfg.has_action()
             || cfg.agent.is_some()
         {
@@ -813,6 +885,19 @@ where
     }
     if stop_on_no_work && keep_running {
         return Err("pass either --stop-on-no-work or --keep-running, not both".to_owned());
+    }
+    let has_steer_flags = steer_agent.is_some()
+        || steer_message.is_some()
+        || steer_message_file.is_some()
+        || steer_message_stdin
+        || steer_mode.is_some()
+        || steer_wake
+        || clear_steers_agent.is_some();
+    if has_steer_flags && !control {
+        return Err(
+            "--steer, --clear-steers, --message, --message-file, --message-stdin, --mode and --wake are only used with --control"
+                .to_owned(),
+        );
     }
     if control_socket.is_some() && !headless && !control && !status {
         return Err(
@@ -873,6 +958,47 @@ where
                     .to_owned(),
             );
         }
+        let msg_sources = usize::from(steer_message.is_some())
+            + usize::from(steer_message_file.is_some())
+            + usize::from(steer_message_stdin);
+        if msg_sources > 1 {
+            return Err(
+                "pass at most one of --message, --message-file or --message-stdin".to_owned(),
+            );
+        }
+        if steer_agent.is_some() && msg_sources == 0 {
+            return Err(
+                "--steer requires one of --message <text>, --message-file <path> or --message-stdin"
+                    .to_owned(),
+            );
+        }
+        if steer_agent.is_none()
+            && (msg_sources > 0 || steer_mode.is_some() || steer_wake)
+        {
+            return Err(
+                "--message, --message-file, --message-stdin, --mode and --wake require --steer <role>"
+                    .to_owned(),
+            );
+        }
+        if let Some(ref mode_raw) = steer_mode
+            && crate::steer::SteerMode::parse(mode_raw).is_none()
+        {
+            return Err(format!(
+                "unknown steer mode `{mode_raw}` (choose steer, queue or redirect)"
+            ));
+        }
+        if let Some(ref target) = steer_agent {
+            if cfg.stop_all || cfg.stop_agents.contains(target) {
+                return Err(format!(
+                    "agent `{target}` cannot be both steered and stopped in the same command"
+                ));
+            }
+            if clear_steers_agent.as_deref() == Some(target.as_str()) {
+                return Err(format!(
+                    "agent `{target}` cannot be both steered and cleared in the same command"
+                ));
+            }
+        }
         let ctrl = ControlCli {
             root,
             state_root,
@@ -884,11 +1010,18 @@ where
             stop_all: cfg.stop_all,
             stop_on_no_work,
             keep_running,
+            steer_agent,
+            steer_message,
+            steer_message_file,
+            steer_message_stdin,
+            steer_mode,
+            wake: steer_wake,
+            clear_steers_agent,
             json: status_json,
         };
         if !ctrl.has_action() {
             return Err(
-                "--control needs at least one action (for example --start-agent <name>, --stop-agent <name>, --start-all, --stop-all, --stop-on-no-work or --keep-running)"
+                "--control needs at least one action (for example --start-agent <name>, --stop-agent <name>, --steer <role> --message <text>, --clear-steers <role>, --start-all, --stop-all, --stop-on-no-work or --keep-running)"
                     .to_owned(),
             );
         }
@@ -1038,6 +1171,13 @@ mod tests {
                 stop_all: false,
                 stop_on_no_work: true,
                 keep_running: false,
+                steer_agent: None,
+                steer_message: None,
+                steer_message_file: None,
+                steer_message_stdin: false,
+                steer_mode: None,
+                wake: false,
+                clear_steers_agent: None,
                 json: true,
             })))
         );
@@ -1159,5 +1299,50 @@ mod tests {
         assert!(HELP.contains("--install-forgejo"));
         assert!(!HELP.contains("real engine yet"));
         assert!(HELP.contains("scripted engine"));
+        assert!(HELP.contains("--steer"));
+        assert!(HELP.contains("--clear-steers"));
+    }
+
+    #[test]
+    fn control_steer_and_clear_steers_parse_and_validate_cleanly() {
+        let parsed = parse(&[
+            "--control",
+            "--steer",
+            "coder",
+            "--message",
+            "Switch to PR #42",
+            "--mode",
+            "redirect",
+            "--wake",
+            "--json",
+        ])
+        .expect("valid steer command");
+        match parsed {
+            Invocation::Control(ctrl) => {
+                assert_eq!(ctrl.steer_agent.as_deref(), Some("coder"));
+                assert_eq!(ctrl.steer_message.as_deref(), Some("Switch to PR #42"));
+                assert_eq!(ctrl.steer_mode.as_deref(), Some("redirect"));
+                assert!(ctrl.wake);
+                assert!(ctrl.json);
+            }
+            other => panic!("unexpected invocation: {other:?}"),
+        }
+
+        let clear = parse(&["--control", "--clear-steers", "coder"]).expect("valid clear-steers");
+        match clear {
+            Invocation::Control(ctrl) => {
+                assert_eq!(ctrl.clear_steers_agent.as_deref(), Some("coder"));
+            }
+            other => panic!("unexpected invocation: {other:?}"),
+        }
+
+        // Reject missing message source, multiple message sources, unknown mode,
+        // steer without --control, and conflicting steer+stop on same agent.
+        assert!(parse(&["--control", "--steer", "coder"]).is_err());
+        assert!(parse(&["--control", "--steer", "coder", "--message", "a", "--message-stdin"]).is_err());
+        assert!(parse(&["--control", "--steer", "coder", "--message", "a", "--mode", "bogus"]).is_err());
+        assert!(parse(&["--steer", "coder", "--message", "a"]).is_err());
+        assert!(parse(&["--control", "--steer", "coder", "--message", "a", "--stop-agent", "coder"]).is_err());
+        assert!(parse(&["--control", "--steer", "coder", "--message", "a", "--clear-steers", "coder"]).is_err());
     }
 }

@@ -1536,6 +1536,16 @@ struct ControlRequest {
     stop_on_no_work: bool,
     #[serde(default)]
     keep_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer_mode: Option<crate::steer::SteerMode>,
+    #[serde(default)]
+    steer_wake: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clear_steers_agent: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1553,6 +1563,10 @@ pub struct ControlResponse {
     pub session_files: Option<(PathBuf, PathBuf)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readable_transcript: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_result: Option<crate::steer::SteerResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_steers: Option<usize>,
 }
 
 fn validate_headless_preconditions(
@@ -2073,11 +2087,13 @@ fn handle_one_control_stream(
     );
 
     let resp = match apply_result {
-        Ok(actions) => ControlResponse {
+        Ok(outcome) => ControlResponse {
             ok: true,
-            actions,
+            actions: outcome.actions,
             error: None,
             status: Some(snap),
+            steer_result: outcome.steer_result,
+            cleared_steers: outcome.cleared_steers,
             ..ControlResponse::default()
         },
         Err(error) => ControlResponse {
@@ -2125,13 +2141,19 @@ fn write_control_response(stream: &mut UnixStream, resp: &ControlResponse) -> Re
         .map_err(|e| format!("response write failed: {e}"))
 }
 
+struct ControlApplyOutcome {
+    actions: Vec<String>,
+    steer_result: Option<crate::steer::SteerResult>,
+    cleared_steers: Option<usize>,
+}
+
 fn apply_control_request(
     req: &ControlRequest,
     layout: &Layout,
     engine: &mut Engine,
     auto_park: &mut StopOnNoWorkTracker,
     daemon_stop_on_no_work: &mut bool,
-) -> Result<Vec<String>, String> {
+) -> Result<ControlApplyOutcome, String> {
     if req.start_all && req.stop_all {
         return Err("cannot pass both `--start-all` and `--stop-all`".to_owned());
     }
@@ -2295,8 +2317,94 @@ fn apply_control_request(
         actions.push(format!("stopped agent `{stop_name}`"));
     }
 
-    // Global daemon auto-park toggle when neither `--start-agent` nor `--start-all` was specified.
-    if to_start.is_empty() {
+    let mut steer_result = None;
+    let mut cleared_steers = None;
+    let mut need_tick = !to_start.is_empty();
+
+    if let Some(clear_name) = req.clear_steers_agent.as_deref() {
+        let cleared = engine.clear_steers(clear_name)?;
+        cleared_steers = Some(cleared);
+        let msg = format!("cleared {cleared} pending steer(s) for `{clear_name}`");
+        log_daemon(&format!("control: {msg}"));
+        actions.push(msg);
+    }
+
+    if let Some(steer_name) = req.steer_agent.as_deref() {
+        let msg_text = req
+            .steer_message
+            .as_deref()
+            .ok_or_else(|| "steer request missing message".to_owned())?;
+        let mode = req.steer_mode.unwrap_or_default();
+        let before_agent = engine
+            .board()
+            .agents
+            .into_iter()
+            .find(|a| a.name == steer_name);
+        let res = engine.steer_agent(
+            steer_name,
+            msg_text,
+            mode,
+            crate::steer::SteerSource::ControlCli,
+            req.steer_wake,
+        )?;
+        let effective_auto_park = if req.keep_running {
+            false
+        } else if req.stop_on_no_work {
+            true
+        } else {
+            *daemon_stop_on_no_work
+        };
+        if res.delivery == crate::steer::SteerDelivery::WokeAndQueued
+            && let Some(before) = before_agent.as_ref()
+        {
+            if effective_auto_park {
+                auto_park.arm_for_fresh_wake(before);
+            } else {
+                auto_park.disarm(steer_name);
+            }
+        }
+        let mut summary = match res.delivery {
+            crate::steer::SteerDelivery::InjectedMidTurn => format!(
+                "steered `{steer_name}` mid-turn (id: {}, run: {})",
+                res.steer_id,
+                res.run_id.as_deref().unwrap_or("-")
+            ),
+            crate::steer::SteerDelivery::QueuedNextRun => format!(
+                "queued steer for `{steer_name}` (id: {}, pending: {})",
+                res.steer_id, res.pending_count
+            ),
+            crate::steer::SteerDelivery::WokeAndQueued => format!(
+                "woke `{steer_name}` and queued steer (id: {}, pending: {})",
+                res.steer_id, res.pending_count
+            ),
+            crate::steer::SteerDelivery::Redirected => format!(
+                "redirected `{steer_name}` (id: {}, pending: {}, workspace preserved)",
+                res.steer_id, res.pending_count
+            ),
+        };
+        if let Some(note) = res.note.as_deref().filter(|s| !s.trim().is_empty()) {
+            summary.push_str(" — ");
+            summary.push_str(note);
+        }
+        log_daemon(&format!("control: {summary}"));
+        actions.push(summary);
+        if req.stop_on_no_work {
+            *daemon_stop_on_no_work = true;
+            if res.delivery != crate::steer::SteerDelivery::WokeAndQueued
+                && let Some(before) = before_agent.as_ref()
+                && before.desired == Desired::Started
+            {
+                auto_park.arm_existing(before);
+            }
+        } else if req.keep_running {
+            *daemon_stop_on_no_work = false;
+            auto_park.clear();
+        }
+        steer_result = Some(res);
+        need_tick = true;
+    }
+
+    if to_start.is_empty() && req.steer_agent.is_none() {
         if req.stop_on_no_work {
             *daemon_stop_on_no_work = true;
             let current = engine.board();
@@ -2314,14 +2422,36 @@ fn apply_control_request(
             log_daemon("control: disabled --stop-on-no-work (keep-running)");
             actions.push("disabled stop-on-no-work (keep-running)".to_owned());
         }
-    } else {
-        // Advance one engine tick immediately so newly started agents queue their session
-        // before `run_control` returns to the caller.
+    } else if need_tick {
         engine.tick();
         let _ = auto_park.reconcile_after_tick(engine);
     }
 
-    Ok(actions)
+    Ok(ControlApplyOutcome {
+        actions,
+        steer_result,
+        cleared_steers,
+    })
+}
+
+fn validate_control_steer_response(
+    wants_steer: bool,
+    wants_clear: bool,
+    resp: &ControlResponse,
+) -> Result<(), String> {
+    if wants_steer && resp.steer_result.is_none() {
+        return Err(format!(
+            "running headless daemon (version {}) ignored `--steer` because it predates steer support; restart the daemon with the updated binary and retry",
+            resp.status.as_ref().map(|s| s.version.as_str()).unwrap_or("unknown")
+        ));
+    }
+    if wants_clear && resp.cleared_steers.is_none() {
+        return Err(format!(
+            "running headless daemon (version {}) ignored `--clear-steers` because it predates steer support; restart the daemon with the updated binary and retry",
+            resp.status.as_ref().map(|s| s.version.as_str()).unwrap_or("unknown")
+        ));
+    }
+    Ok(())
 }
 
 /// Send a live start/stop command to a running `--headless` daemon over its private Unix
@@ -2340,6 +2470,46 @@ pub fn run_control(cli: ControlCli) -> Result<String, String> {
             ));
         }
     }
+
+    // Read and validate steer inputs BEFORE opening the control socket so
+    // interactive `--message-stdin` or slow `--message-file` reads never trip
+    // the daemon's 2-second idle socket read timeout.
+    let wants_steer = cli.steer_agent.is_some();
+    let wants_clear = cli.clear_steers_agent.is_some();
+    let steer_message = if wants_steer {
+        let raw = if let Some(msg) = cli.steer_message {
+            msg
+        } else if let Some(path) = cli.steer_message_file {
+            fs::read_to_string(&path).map_err(|error| {
+                format!(
+                    "steer message file {} cannot be read: {error}",
+                    path.display()
+                )
+            })?
+        } else if cli.steer_message_stdin {
+            let mut raw = String::new();
+            io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|error| format!("steer message could not be read from stdin: {error}"))?;
+            raw
+        } else {
+            return Err(
+                "--steer requires --message <text>, --message-file <path> or --message-stdin"
+                    .to_owned(),
+            );
+        };
+        Some(crate::steer::validate_and_normalize_text(&raw)?)
+    } else {
+        None
+    };
+    let steer_mode = match cli.steer_mode.as_deref() {
+        Some(raw) => Some(
+            crate::steer::SteerMode::parse(raw).ok_or_else(|| {
+                format!("unknown steer mode `{raw}` (choose steer, queue or redirect)")
+            })?,
+        ),
+        None => None,
+    };
 
     let (layout, data_root) = resolve_paths(cli.root, cli.state_root, cli.data_root)?;
     let socket_path = resolve_control_socket_path(&layout, cli.control_socket.as_deref())?;
@@ -2373,6 +2543,11 @@ pub fn run_control(cli: ControlCli) -> Result<String, String> {
         stop_all: cli.stop_all,
         stop_on_no_work: cli.stop_on_no_work,
         keep_running: cli.keep_running,
+        steer_agent: cli.steer_agent,
+        steer_message,
+        steer_mode,
+        steer_wake: cli.wake,
+        clear_steers_agent: cli.clear_steers_agent,
         ..ControlRequest::default()
     };
     let mut payload =
@@ -2424,6 +2599,7 @@ pub fn run_control(cli: ControlCli) -> Result<String, String> {
             .error
             .unwrap_or_else(|| "control command was rejected by headless daemon".to_owned()));
     }
+    validate_control_steer_response(wants_steer, wants_clear, &resp)?;
 
     if cli.json {
         return serde_json::to_string_pretty(&resp)
@@ -3398,6 +3574,10 @@ mod tests {
             active_program: None,
             next_program: None,
             codex_sandbox: None,
+            pending_steers: 0,
+            last_steer_summary: None,
+            last_steer_at: None,
+            mid_turn_steer_supported: false,
         }
     }
 
@@ -3563,5 +3743,58 @@ mod tests {
         let req_wire = serde_json::to_string(&req).expect("serialize cmd request");
         let req_decoded: ControlRequest = serde_json::from_str(&req_wire).expect("deserialize");
         assert_eq!(req_decoded.command, Some(cmd));
+    }
+
+    #[test]
+    fn mixed_version_v02_daemon_response_without_steer_fields_is_rejected_honestly() {
+        let legacy_json = r#"{
+            "ok": true,
+            "actions": [],
+            "status": {
+                "version": "0.2.1",
+                "updated_unix_ms": 1796743477000,
+                "engine_running": true,
+                "daemon_pid": 12345,
+                "ready_for_headless": true,
+                "ready_for_idle_headless": true,
+                "healthy": true,
+                "idle_standby": false,
+                "stop_on_no_work": false,
+                "control_socket": "/tmp/state/headless.sock",
+                "terms_acknowledged": true,
+                "terms_version": 2,
+                "required_terms_version": 2,
+                "confined": true,
+                "confinement": "landlock",
+                "config_dir": "/tmp/cfg",
+                "state_dir": "/tmp/state",
+                "data_dir": "/tmp/data",
+                "forgejo": {
+                    "binary_installed": true,
+                    "version": "17.0.0",
+                    "state": "running",
+                    "url": "http://127.0.0.1:3000",
+                    "admin_login": "admin",
+                    "repositories": 1
+                },
+                "default_endpoint": {
+                    "configured": true,
+                    "base_url": "http://127.0.0.1:9",
+                    "protocol": "chat-completions",
+                    "model": "m",
+                    "key_present": true
+                },
+                "agents": [],
+                "blocking_reasons": []
+            }
+        }"#;
+        let resp: ControlResponse = serde_json::from_str(legacy_json).expect("v0.2.1 json parses");
+        let err_steer = validate_control_steer_response(true, false, &resp)
+            .expect_err("steer must fail against v0.2.1 response");
+        assert!(err_steer.contains("0.2.1") && err_steer.contains("restart"));
+        let err_clear = validate_control_steer_response(false, true, &resp)
+            .expect_err("clear-steers must fail against v0.2.1 response");
+        assert!(err_clear.contains("0.2.1") && err_clear.contains("restart"));
+        assert!(validate_control_steer_response(false, false, &resp).is_ok());
     }
 }

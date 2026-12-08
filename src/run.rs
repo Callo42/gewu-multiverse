@@ -126,6 +126,9 @@ pub struct RoleRunPlan {
     /// never accessible to Landlock-confined agents).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_cookie: Option<String>,
+    /// One-shot operator steering directives queued for this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steers: Vec<crate::steer::PlannedSteer>,
 }
 
 impl RoleRunPlan {
@@ -153,6 +156,7 @@ impl RoleRunPlan {
             && self.mcp_config.is_none()
             && self.runtime_socket.is_none()
             && self.runtime_cookie.is_none()
+            && self.steers.is_empty()
     }
 }
 
@@ -4583,6 +4587,18 @@ pub fn readable_transcript(run_dir: &Path) -> String {
             )),
             Record::NativeText { ts, text } => {
                 out.push_str(&format!("{ts}  native: {}\n", bounded(text, 4000)));
+            }
+            Record::OperatorSteer {
+                ts,
+                mode,
+                delivery,
+                text,
+                ..
+            } => {
+                out.push_str(&format!(
+                    "{ts}  operator steer ({mode}, {delivery}): {}\n",
+                    bounded(text, 800)
+                ));
             }
             Record::ModelReply {
                 ts,

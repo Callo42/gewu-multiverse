@@ -204,8 +204,13 @@ gewu-multiverse --headless
 gewu-multiverse --configure --stop-all
 gewu-multiverse --headless --allow-idle
 
-# 3. 在线控制运行中的守护进程（无需重启 Forgejo，修改 instruction.md 自动生效）：
+# 3. 在线控制与敏捷引导运行中的角色（无需重启 Forgejo，不修改 instruction.md）：
 gewu-multiverse --control --start-agent coder --stop-on-no-work
+gewu-multiverse --control --steer coder --message "优先处理 PR #42" --json
+gewu-multiverse --control --steer coder --mode queue --message "本轮结束后补全文档检查"
+gewu-multiverse --control --steer coder --mode redirect --message "立即转去修复 #19"
+gewu-multiverse --control --steer coder --message "唤醒并处理 #21" --wake
+gewu-multiverse --control --clear-steers coder
 gewu-multiverse --control --stop-agent coder
 gewu-multiverse --control --stop-all --json
 
@@ -216,9 +221,18 @@ gewu-multiverse --status --json
 
 可通过 `--config-dir <dir>`、`--state-dir <dir>`、`--data-dir <dir>` 自由重定向所有目录。
 
-## `v0.2.0` 升级与向后兼容承诺
+## 运行中敏捷引导（Steer，`v0.3.0`）
 
-从 `v0.1.x`（包括下游 `matrixorg` 无头部署）平滑升级至 `v0.2.0` **零破坏**：
+`gewu-multiverse` 保持跨轮无状态闭环（不演变为持续漂移的长聊天框），同时在 TUI（单键 `g` 内联输入条）与 CLI（`--control --steer`）提供统一的 **Steer** 原语：
+
+- **`steer`（默认）：** 向正在执行中的常驻 Harness 轮次（`dsh 0.2.2-rc.5`、`pi 1.8.0`、`codex 0.174.0`、`opencode 2.4.5`）即时注入一次性 `<operator-directive>`，下一模型步立即生效；若当前空闲或使用旧版 `built-in` 引擎，则如实回退至角色私有持久队列（`<state-dir>/<role>/steers/`，`0700`/`0600`，单角色上限 16 条 / 单条 16 KiB）。
+- **`queue`：** 不打断当前轮次，持久化排队并在当前轮结束后零延迟立即启动下一轮。
+- **`redirect`：** 置顶排队并优雅中断当前轮次（保持热常驻运行时不重启），完整保留 `workspace/` 已有改动并立即以新指令启动新一轮。
+- **停机静默铁律：** 处于 `desired = "stopped"` 的角色默认拒绝引导并提示先启动或显式传 `--wake`（TUI 需按 `y` 明确确认）。所有引导均经密钥脱敏并写入 `transcript.jsonl`（`operator_steer`）与 `run.log`。
+
+## `v0.3.0` 升级与向后兼容承诺
+
+从 `v0.1.x` / `v0.2.x`（包括下游 `matrixorg` 无头部署）平滑升级至 `v0.3.0` **零破坏**：
 
 - 既有未声明 `default_harness`、`wake_mode`、`default_context` 的老 `multiverse.toml` 自动沿用原有引擎（含 `built-in`）、`wake_mode = "periodic"`、`context = "none"` 与最小 Forgejo 权限，绝不静默切换。
 - `--headless --allow-idle`、`--control`、`--configure`、`--status --json` 及 `headless-status.json` 既有接口与字段 100% 兼容。

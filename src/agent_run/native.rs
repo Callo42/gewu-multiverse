@@ -593,6 +593,7 @@ fn run_reason(ending: RunEnding, summary: &str, state: &NativeState) -> Option<S
             }
         }
         RunEnding::Refused => Some(non_success_reason(state)),
+        RunEnding::Stopped => (!summary.trim().is_empty()).then(|| summary.to_owned()),
     }
 }
 
@@ -1204,7 +1205,7 @@ fn run_via_resident_runtime(
     let mut stderr_carry = String::new();
 
     let prompt_text = String::from_utf8_lossy(instruction).into_owned();
-    let exit_code = crate::harness_runtime::execute_on_runtime(
+    let turn_outcome = crate::harness_runtime::execute_on_runtime(
         socket,
         cookie,
         &plan.run_id,
@@ -1240,8 +1241,28 @@ fn run_via_resident_runtime(
                     }
                 }
             }
+            crate::harness_runtime::RuntimeOutput::SteerApplied {
+                steer_id,
+                mode,
+                source,
+                text,
+            } => {
+                let cleaned = redact_native(secret, text);
+                let _ = transcript.append(&Record::operator_steer(
+                    steer_id,
+                    mode,
+                    source,
+                    crate::steer::SteerDelivery::InjectedMidTurn.as_str(),
+                    &cleaned,
+                ));
+                log.line(&format!(
+                    "operator steer injected mid-turn ({mode}): {}",
+                    crate::steer::summarize(&cleaned, 200)
+                ));
+            }
         },
     )?;
+    let exit_code = turn_outcome.exit_code;
 
     if let Some(pushed) = crate::workspace::pushed_during(&push_watch) {
         let repository = crate::workspace::remote_full_name(&pushed.repository);
@@ -1274,6 +1295,21 @@ fn run_via_resident_runtime(
             log,
             &mut state,
         );
+    }
+
+    if turn_outcome.interrupted {
+        for text in state.outcome.committed_texts() {
+            let _ = transcript.append(&Record::native_text(text.clone()));
+        }
+        let reason = "the run was redirected by operator steer";
+        let _ = crate::run::write_native_progress(
+            &shell.run_dir,
+            "stopped",
+            reason,
+            true,
+            state.outcome.tool_warning().map(String::as_str),
+        );
+        return Ok(RunEnd::stopped(reason));
     }
 
     let resolution = state.outcome.finish(Some(exit_code), SupervisorEnd::Natural);

@@ -169,7 +169,7 @@ cargo install --git https://github.com/Callo42/gewu-multiverse
 gewu-multiverse
 ```
 
-1. **First run:** Review and accept the host confinement warnings (`y`), configure your default model endpoint (`t` to test), choose initial agents, and press `⏎` → `e` on each card to write its `instruction.md`. Press `s` to start or stop an agent, `p` to switch or install harnesses, `f` to view Forgejo credentials/URL, and `?` for all keys.
+1. **First run:** Review and accept the host confinement warnings (`y`), configure your default model endpoint (`t` to test), choose initial agents, and press `⏎` → `e` on each card to write its `instruction.md`. Press `s` to start or stop an agent, `g` to send a one-shot steer (`Tab` cycles `steer` / `queue` / `redirect`), `p` to switch or install harnesses, `f` to view Forgejo credentials/URL, and `?` for all keys.
 2. **Auto-attach to a running daemon:** If `gewu-multiverse --headless` is already running against the same directories, running `gewu-multiverse` automatically attaches to it as a live console. Pressing `q` detaches cleanly without interrupting Forgejo or running agents; pressing `Q` stops the daemon cleanly.
 3. **Scripted preview without Forgejo:** `gewu-multiverse --demo`
 
@@ -206,8 +206,13 @@ gewu-multiverse --headless
 gewu-multiverse --configure --stop-all
 gewu-multiverse --headless --allow-idle
 
-# 3. Control live roles without restarting Forgejo (instruction.md is re-read automatically):
+# 3. Control and steer live roles without restarting Forgejo (instruction.md stays untouched):
 gewu-multiverse --control --start-agent coder --stop-on-no-work
+gewu-multiverse --control --steer coder --message "Prioritize PR #42 first" --json
+gewu-multiverse --control --steer coder --mode queue --message "Audit docs after this run"
+gewu-multiverse --control --steer coder --mode redirect --message "Switch to fix #19"
+gewu-multiverse --control --steer coder --message "Wake and triage #21" --wake
+gewu-multiverse --control --clear-steers coder
 gewu-multiverse --control --stop-agent coder
 gewu-multiverse --control --stop-all --json
 
@@ -218,7 +223,16 @@ gewu-multiverse --status --json
 
 All custom paths can be relocated via `--config-dir <dir>`, `--state-dir <dir>`, and `--data-dir <dir>`.
 
-## Compatibility & upgrading to `v0.2.0`
+## Agile mid-run steering (`v0.3.0`)
+
+`gewu-multiverse` stays stateless across rounds (no drifting chat history) while letting operators intervene cleanly at any moment through one unified **Steer** primitive across both TUI (`g`) and CLI (`--control --steer`):
+
+- **`steer` (default):** Injects a one-shot `<operator-directive>` directly into the active resident harness turn (`dsh 0.2.2-rc.5`, `pi 1.8.0`, `codex 0.174.0`, `opencode 2.4.5`) before the next model step; if no turn is active or the role uses the frozen `built-in` engine, falls back honestly to the durable per-role queue (`<state-dir>/<role>/steers/`, `0700`/`0600`, max 16 items / 16 KiB each).
+- **`queue`:** Persists the directive for the very next run without interrupting an in-flight turn (launches immediately with zero delay once the active run finishes).
+- **`redirect`:** Places the directive at the front of the queue, cleanly interrupts the active turn without recycling the warm runtime, preserves all existing files in `workspace/`, and immediately launches a fresh run with the new directive.
+- **Strict stopped-role guard:** Stopped roles (`desired = "stopped"`) refuse steers by default and prompt to start first or pass explicit `--wake` (or confirm `y` in TUI). Every applied steer is redacted and recorded as `operator_steer` in `transcript.jsonl` and `run.log`.
+
+## Compatibility & upgrading to `v0.3.0`
 
 Upgrading an existing `v0.1.x` installation (including downstream `matrixorg` headless deployments) is **non-breaking**:
 
