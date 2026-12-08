@@ -18,7 +18,7 @@
 //! 6. TUI `RemoteDaemonEngine` auto-attach to live `--headless` daemon, safe detach (`shutdown()`
 //!    leaves daemon & Forgejo alive), and explicit `stop_daemon()`.
 //! 7. Exact `matrixorg` `v0.7.0` live `--headless --allow-idle` + `--control --stop-on-no-work` zero-regression proof.
-//! 8. Real upgraded native harnesses (`dsh 0.2.2-rc.5`, `pi 1.6.1`, `codex 0.172.0`, `opencode 2.4.2`)
+//! 8. Real upgraded native harnesses (`dsh 0.2.2-rc.5`, `pi 1.8.0`, `codex 0.174.0`, `opencode 2.4.5`)
 //!    via per-role resident `HarnessRuntime` under Landlock across two sequential ephemeral wakes
 //!    (when `GEWU_V020_PROBE_ROOT` points to the unpacked official harness directories).
 

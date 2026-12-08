@@ -33,13 +33,13 @@ pub const NATIVE_PROGRAMS: [Program; 4] =
 pub(crate) fn artefact_url(program: Program) -> Option<&'static str> {
     match program {
         Program::Pi => Some(
-            "https://github.com/earendil-works/pi/releases/download/v1.6.1/pi-linux-x64.tar.gz",
+            "https://github.com/earendil-works/pi/releases/download/v1.8.0/pi-linux-x64.tar.gz",
         ),
         Program::Codex => Some(
-            "https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
+            "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-package-x86_64-unknown-linux-musl.tar.gz",
         ),
         Program::Opencode => {
-            Some("https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.2.tgz")
+            Some("https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.4.5.tgz")
         }
         Program::Dsh => Some("https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.2-rc.5.tgz"),
         Program::Builtin => None,
@@ -49,9 +49,9 @@ pub(crate) fn artefact_url(program: Program) -> Option<&'static str> {
 /// The official artefact SHA-256 for the single-file tarballs.
 pub(crate) fn artefact_sha256(program: Program) -> &'static str {
     match program {
-        Program::Pi => "3c7f00715eb512e165c0da8cad314d73c83b54d5bf7748be4adc618fc8357b68",
-        Program::Codex => "63e3b00065ed7f62166d0522e17f663cb866a31d80d03e63365482ed34a1d991",
-        Program::Opencode => "99d288cb5c68411622cbd5a5629afb8f07110cd0a748d7cdd7eb34b08cf56f5a",
+        Program::Pi => "acb943e33e71fe6f4db786f869724d3f43fa20dccac5d6b6b7e0d7461831a2f0",
+        Program::Codex => "c354d08714521549f1b7f68de00c1eceab1672ef621f421e803ba056a7a51013",
+        Program::Opencode => "b8267b620dc96ff1b093c25a601226e315c346b9eb9a5ab0a8be5849ac871c7e",
         Program::Dsh => "67da5a3c458f46cd278e0eec6ad0e3a44e99fd13087c6f11a1b362268900a52c",
         Program::Builtin => "",
     }
@@ -178,10 +178,10 @@ impl Program {
     pub fn pinned_version(self) -> &'static str {
         match self {
             Self::Builtin => "",
-            Self::Pi => "1.6.1",
-            Self::Codex => "0.172.0",
+            Self::Pi => "1.8.0",
+            Self::Codex => "0.174.0",
             Self::Dsh => "0.2.2-rc.5",
-            Self::Opencode => "2.4.2",
+            Self::Opencode => "2.4.5",
         }
     }
 
@@ -198,10 +198,10 @@ impl Program {
     pub fn download_mb(self) -> u32 {
         match self {
             Self::Builtin => 0,
-            Self::Pi => 57,
-            Self::Codex => 192,
+            Self::Pi => 59,
+            Self::Codex => 188,
             Self::Dsh => 1231,
-            Self::Opencode => 125,
+            Self::Opencode => 133,
         }
     }
 

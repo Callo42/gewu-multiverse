@@ -70,7 +70,7 @@ fn install_pi_fixture(data_root: &Path) {
         std::env::var("GEWU_PI_BINARY").unwrap_or_else(|_| panic!("GEWU_PI_BINARY is not set"));
     let source = PathBuf::from(source);
     assert!(source.is_file(), "{} is not a file", source.display());
-    let root = data_root.join("harnesses/pi/1.6.1");
+    let root = data_root.join("harnesses/pi/1.8.0");
     fs::create_dir_all(root.join("pi")).expect("the fixture directory");
     let target = root.join("pi/pi");
     if !target.exists() {
@@ -81,8 +81,8 @@ fn install_pi_fixture(data_root: &Path) {
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("the fixture mode");
     let record = InstallRecord {
         program: "pi".to_owned(),
-        version: "1.6.1".to_owned(),
-        sha256: "3c7f00715eb512e165c0da8cad314d73c83b54d5bf7748be4adc618fc8357b68".to_owned(),
+        version: "1.8.0".to_owned(),
+        sha256: "acb943e33e71fe6f4db786f869724d3f43fa20dccac5d6b6b7e0d7461831a2f0".to_owned(),
         license: "MIT".to_owned(),
         entrypoint: "pi/pi".to_owned(),
         resources: None,

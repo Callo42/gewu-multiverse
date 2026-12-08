@@ -48,7 +48,7 @@
 - **单轮无状态完备闭包：** 跨轮不延续聊天记录。每次唤醒时，Supervisor 先机械拼接一份极简 `<environment-snapshot>`（本次唤醒原因、本地 Git 状态、指派给自己的开放 Issue、自己的开放 PR，以及该角色按需勾选的团队视图或沙盒内 `hydrate_cmd` 输出），在**全新临时 Session** 中执行 `instruction.md`，完全依据**客观动作账本**（MCP 写入、Git 推送与原生终态事件，中英文 Prompt 一视同仁）判定本轮结果，随后销毁该 Session。
 - **双层后台 Server 架构：**
   - **外层守护进程（`--headless`）：** 原生适配 `systemd` 与无人值守服务器。当该目录已有守护进程运行时，直接执行 `gewu-multiverse` 会通过私有 Unix Socket **自动附着**为实时控制台（按 `q` 仅退出界面、不中断 Forgejo 与运行中的角色；按 `Q` 可显式关闭守护进程）。
-  - **内层每角色独立热驻 `HarnessRuntime`：** 严格**每角色在自己的 Landlock 沙盒内独占一套常驻运行时**（绝不跨角色共享；每角色的运行时 Socket、MCP 桥 Socket 与本地 Git 代理均受独立 256 位 `0600` 随机 Cookie/口令认证，且仅存放于该角色只读目录内），空闲超过 `runtime_idle_secs`（默认 `300s`）自动回收释放内存。内置 4 款经实测锁定的纯开源 Harness：**DeepSeek Harness（`dsh` `0.2.2-rc.5`，全新安装默认）**、**Pi（`1.6.1`）**、**Codex（`0.172.0`）**、**OpenCode（`2.4.2`）**；旧版 `built-in` 引擎冻结保留用于老配置无感兼容。
+  - **内层每角色独立热驻 `HarnessRuntime`：** 严格**每角色在自己的 Landlock 沙盒内独占一套常驻运行时**（绝不跨角色共享；每角色的运行时 Socket、MCP 桥 Socket 与本地 Git 代理均受独立 256 位 `0600` 随机 Cookie/口令认证，且仅存放于该角色只读目录内），空闲超过 `runtime_idle_secs`（默认 `300s`）自动回收释放内存。内置 4 款经实测锁定的纯开源 Harness：**DeepSeek Harness（`dsh` `0.2.2-rc.5`，全新安装默认）**、**Pi（`1.8.0`）**、**Codex（`0.174.0`）**、**OpenCode（`2.4.5`）**；旧版 `built-in` 引擎冻结保留用于老配置无感兼容。
 - **可切换唤醒模式（`periodic` | `event` | `hybrid`）：** 全新安装默认 `hybrid`（内置 Forgejo 本机 HMAC-SHA256 Webhook，带投递去重、防抖、冷却限频与防回声 + 300 秒兜底巡检），也支持纯 `event` 事件驱动或 `periodic` 定时轮询。**处于 `desired = "stopped"` 的角色在任何模式下都绝对静默：0 次唤醒、0 次模型调用。**
 - **内部 GitHub 分层权限：** 默认仅授予最小执行权（查派给自己的 Issue、读 Issue/PR、评论、经认证本地 Git 代理推分支——沙盒内无原始 Forgejo Token、提/改自己的 PR）。按角色需要单独开通更高团队权限：
   - `triage`：列举/新建/更新/派单/打标签/关闭/重开 Issue；

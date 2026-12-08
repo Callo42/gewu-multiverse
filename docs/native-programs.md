@@ -23,11 +23,11 @@ the Responses bridge; `pi` exposes only `read`, `bash`, `edit`, and `write`).
 | id | version | official package | licence | protocols | resident runtime mode |
 | --- | --- | --- | --- | --- | --- |
 | `dsh` *(fresh default)* | 0.2.2-rc.5 | `@deepseek-ai/dsh` npm package, locked closure | MIT | Chat Completions, Responses, Anthropic Messages | `dsh --profile sdk` (ephemeral `sessionId` per wake) |
-| `pi` | 1.6.1 | `github.com/earendil-works/pi` release tarball | MIT | Chat Completions, Responses, Anthropic Messages | `pi --mode rpc --no-session` (`new_session` per wake) |
-| `codex` | 0.172.0 | `github.com/openai/codex` release package | Apache-2.0 | Responses | `codex app-server --listen stdio://` (`ephemeral: true` thread per wake) |
-| `opencode` | 2.4.2 | `@opencode/cli` npm package | MIT | Chat Completions, Responses, Anthropic Messages | `opencode serve` (archived session deleted after each wake) |
+| `pi` | 1.8.0 | `github.com/earendil-works/pi` release tarball | MIT | Chat Completions, Responses, Anthropic Messages | `pi --mode rpc --no-session` (`new_session` per wake) |
+| `codex` | 0.174.0 | `github.com/openai/codex` release package | Apache-2.0 | Responses | `codex app-server --listen stdio://` (`ephemeral: true` thread per wake) |
+| `opencode` | 2.4.5 | `@opencode/cli` npm package | MIT | Chat Completions, Responses, Anthropic Messages | `opencode serve` (archived session deleted after each wake) |
 
-Codex is Responses-only. Codex 0.172.0 declares MCP tools inside the Responses
+Codex is Responses-only. Codex 0.174.0 declares MCP tools inside the Responses
 `namespace` extension, which a connection that speaks only plain function calling
 cannot see. For a Codex run the supervisor opens a second loopback transport in front
 of the configured model address: each nested tool is sent as a plain function named
