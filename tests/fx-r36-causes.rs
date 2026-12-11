@@ -79,6 +79,7 @@ fn agent(number: usize) -> AgentView {
         protocol: "chat-completions".to_owned(),
         base_url: "https://model.example/v1".to_owned(),
         model: "demo-model".to_owned(),
+        vision: false,
         key_present: true,
         model_test: EndpointTest::NotRun,
         program_error: None,
@@ -115,6 +116,7 @@ fn view(agents: Vec<AgentView>) -> BoardView {
             base_url: "https://model.example/v1".to_owned(),
             protocol: "chat-completions".to_owned(),
             model: "demo-model".to_owned(),
+            vision: false,
             key_present: true,
             test: EndpointTest::NotRun,
         },
@@ -281,6 +283,7 @@ fn c2_the_program_screen_names_the_opt_out_without_full_access_jargon() {
         protocol: "responses".to_owned(),
         base_url: "http://127.0.0.1:9/v1".to_owned(),
         model: "stub-codex".to_owned(),
+        vision: false,
         codex_sandbox: Some("full-access".to_owned()),
     });
     one.next_program = one.active_program.clone();
@@ -476,6 +479,7 @@ fn c4_active_and_next_are_shown_together_when_they_differ() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:9/v1".to_owned(),
         model: "old-model".to_owned(),
+        vision: false,
         codex_sandbox: None,
     });
     one.next_program = Some(RunProgramView {
@@ -485,6 +489,7 @@ fn c4_active_and_next_are_shown_together_when_they_differ() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:9/v1".to_owned(),
         model: "new-model".to_owned(),
+        vision: false,
         codex_sandbox: None,
     });
     let (mut board, _) = board(view(vec![one]));
@@ -514,6 +519,7 @@ fn c4_an_address_only_change_is_visible_in_the_agent_and_program_facts() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:18889/v1".to_owned(),
         model: "same-model".to_owned(),
+        vision: false,
         codex_sandbox: None,
     };
     let next = RunProgramView {
@@ -553,6 +559,7 @@ fn c4_built_in_program_screen_names_the_shared_model_and_keeps_the_saved_one() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:9/v1".to_owned(),
         model: "w73-dsh".to_owned(),
+        vision: false,
         codex_sandbox: None,
     });
     one.next_program = Some(RunProgramView {
@@ -562,6 +569,7 @@ fn c4_built_in_program_screen_names_the_shared_model_and_keeps_the_saved_one() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:9/v1".to_owned(),
         model: "w73-builtin".to_owned(),
+        vision: false,
         codex_sandbox: None,
     });
     let (mut board, _) = board(view(vec![one]));

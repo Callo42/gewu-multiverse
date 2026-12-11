@@ -4,7 +4,7 @@
 //! 1. `--configure` semantic roles (`--add-role`), wake modes, context views, `hydrate_cmd`,
 //!    tiered permissions (`triage`/`review`/`maintain`), non-secret `--env`, `0600` `--secret-env-file`,
 //!    and rejection of plaintext `--secret-env` arguments.
-//! 2. Exact backward compatibility for `v0.1.43` / `matrixorg` `v0.7.0` configs.
+//! 2. Exact backward compatibility for `v0.1.43` headless configs.
 //!
 //! Live bundled Forgejo E2E tests (`#[ignore]`; run with
 //! `GEWU_FORGEJO_BINARY=/path/to/forgejo-17.0.0-linux-amd64 cargo test --test role-harness-v020 -- --ignored --nocapture --test-threads=1`):
@@ -17,7 +17,7 @@
 //!    strictly 0-wake / 0-LLM-call iron law.
 //! 6. TUI `RemoteDaemonEngine` auto-attach to live `--headless` daemon, safe detach (`shutdown()`
 //!    leaves daemon & Forgejo alive), and explicit `stop_daemon()`.
-//! 7. Exact `matrixorg` `v0.7.0` live `--headless --allow-idle` + `--control --stop-on-no-work` zero-regression proof.
+//! 7. Exact `v0.1.43` live `--headless --allow-idle` + `--control --stop-on-no-work` zero-regression proof.
 //! 8. Real upgraded native harnesses (`dsh 0.2.2-rc.5`, `pi 1.8.0`, `codex 0.174.0`, `opencode 2.4.5`)
 //!    via per-role resident `HarnessRuntime` under Landlock across two sequential ephemeral wakes
 //!    (when `GEWU_V020_PROBE_ROOT` points to the unpacked official harness directories).
@@ -279,8 +279,8 @@ fn configure_creates_semantic_roles_permissions_context_env_and_0600_secrets() {
 }
 
 #[test]
-fn legacy_v0143_matrixorg_config_inherits_builtin_periodic_none_and_least_privilege() {
-    let scratch = Scratch::new("legacy-matrixorg");
+fn legacy_v0143_headless_config_inherits_builtin_periodic_none_and_least_privilege() {
+    let scratch = Scratch::new("legacy-headless");
     fs::create_dir_all(scratch.config().join("agents/agent-1")).expect("agent dir");
     fs::write(
         scratch.config().join("agents/agent-1/instruction.md"),
@@ -976,8 +976,8 @@ fn live_v020_tui_remote_daemon_attach_detach_and_stop_daemon() {
 
 #[test]
 #[ignore = "live bundled Forgejo E2E: set GEWU_FORGEJO_BINARY=/path/to/forgejo-17.0.0-linux-amd64"]
-fn live_v020_matrixorg_v070_exact_zero_regression_contract() {
-    let scratch = Scratch::new("matrixorg-live");
+fn live_v020_legacy_v0143_exact_zero_regression_contract() {
+    let scratch = Scratch::new("legacy-v0143-live");
     install_forgejo_from_env(&scratch.data());
 
     let model = Stub::start(vec![
@@ -985,7 +985,7 @@ fn live_v020_matrixorg_v070_exact_zero_regression_contract() {
         chat_final_reply("There are no open assigned issues right now."),
     ]);
 
-    // Write verbatim matrixorg v0.7.0 config (harness = "", desired = "stopped", zero v0.2.0 fields).
+    // Write verbatim v0.1.43 headless config (harness = "", desired = "stopped", zero v0.2.0 fields).
     fs::create_dir_all(scratch.config().join("agents/agent-1")).expect("agent dir");
     fs::write(
         scratch.config().join("agents/agent-1/instruction.md"),
@@ -999,7 +999,7 @@ next_agent = 2
 
 [endpoint]
 url = "{}"
-model = "matrixorg-chat"
+model = "legacy-headless-chat"
 max_turns = 24
 
 [forgejo]
@@ -1015,7 +1015,7 @@ harness = ""
     fs::write(scratch.config().join("multiverse.toml"), legacy_toml).expect("toml");
     let creds = scratch.config().join("credentials.toml");
     credentials::CredentialsFile::prepare(&creds).expect("creds");
-    credentials::record_secret(&creds, None, "model_key", "sk-matrixorg-test").expect("key");
+    credentials::record_secret(&creds, None, "model_key", "sk-legacy-headless-test").expect("key");
 
     let mut daemon = base_cmd(&scratch)
         .args(["--headless", "--allow-idle"])
@@ -1025,7 +1025,7 @@ harness = ""
         .expect("spawn headless");
 
     // 1. Wait until healthy & idle_standby with strictly 0 LLM calls.
-    wait_until("matrixorg daemon healthy in idle standby", Duration::from_secs(120), || {
+    wait_until("legacy headless daemon healthy in idle standby", Duration::from_secs(120), || {
         let out = base_cmd(&scratch).args(["--status", "--json"]).output().ok();
         let Some(out) = out.filter(|o| o.status.success()) else {
             return false;
@@ -1039,7 +1039,7 @@ harness = ""
     assert_eq!(
         model.requests().len(),
         0,
-        "matrixorg idle standby MUST make 0 model calls"
+        "legacy idle standby MUST make 0 model calls"
     );
 
     // 2. Wake via `--control --start-agent agent-1 --stop-on-no-work --json`.
@@ -1063,7 +1063,7 @@ harness = ""
     assert!(ctrl_json.get("board").is_none(), "legacy --control JSON must stay clean");
 
     // 3. Wait until `agent-1` runs once and auto-parks back to `stopped`.
-    wait_until("matrixorg agent-1 auto-parks after NoWork", Duration::from_secs(60), || {
+    wait_until("legacy agent-1 auto-parks after NoWork", Duration::from_secs(60), || {
         let out = base_cmd(&scratch).args(["--status", "--json"]).output().ok();
         let Some(out) = out.filter(|o| o.status.success()) else {
             return false;
@@ -1080,7 +1080,7 @@ harness = ""
     assert_eq!(reqs.len(), 1, "expected exactly 1 model call before auto-park");
     assert!(
         !reqs[0].body.contains("<environment-snapshot>"),
-        "legacy matrixorg config must NOT inject <environment-snapshot>!"
+        "legacy config must NOT inject <environment-snapshot>!"
     );
 
     // Clean shutdown.
@@ -1088,7 +1088,7 @@ harness = ""
         nix::unistd::Pid::from_raw(daemon.id() as i32),
         nix::sys::signal::Signal::SIGTERM,
     );
-    wait_until("matrixorg daemon exits on SIGTERM", Duration::from_secs(20), || {
+    wait_until("legacy daemon exits on SIGTERM", Duration::from_secs(20), || {
         daemon.try_wait().ok().flatten().is_some()
     });
 }
