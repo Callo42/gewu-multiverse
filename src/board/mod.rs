@@ -104,6 +104,8 @@ pub struct Board {
     /// this screen because it decides whether the address means `/chat/completions`
     /// or `/responses`; on a native agent it can be changed with `←→`.
     model_protocol: crate::harness::Protocol,
+    /// Opt-in multimodal image input toggle shown beneath the model field.
+    model_vision: bool,
     /// The key field was explicitly cleared. An empty key is then a validation
     /// error, not "keep the old key".
     model_key_cleared: bool,
@@ -185,6 +187,7 @@ impl Board {
             model_editing: false,
             model_cursor: 0,
             model_protocol: Protocol::ChatCompletions,
+            model_vision: false,
             model_key_cleared: false,
             model_edited: false,
             model_origin: ModelOrigin::FirstRun,
@@ -332,6 +335,7 @@ impl Board {
                 self.model_key_cleared = false;
                 self.model_protocol = crate::harness::Protocol::parse(&agent.protocol)
                     .unwrap_or(crate::harness::Protocol::ChatCompletions);
+                self.model_vision = agent.vision;
                 self.model_cursor = self.model_fields[0].chars().count();
                 return;
             }
@@ -345,6 +349,7 @@ impl Board {
         self.model_key_cleared = false;
         self.model_protocol = crate::harness::Protocol::parse(&self.view.endpoint.protocol)
             .unwrap_or(crate::harness::Protocol::ChatCompletions);
+        self.model_vision = self.view.endpoint.vision;
         self.model_cursor = self.model_fields[0].chars().count();
     }
 
@@ -354,6 +359,7 @@ impl Board {
             && matches!(self.view.endpoint.test, EndpointTest::Passed { .. })
             && self.model_fields[0].trim() == self.view.endpoint.url.trim()
             && self.model_fields[1].trim() == self.view.endpoint.model.trim()
+            && self.model_vision == self.view.endpoint.vision
     }
 
     /// Whether a test result is still about the values on screen.
@@ -394,6 +400,54 @@ impl Board {
                 key,
             }
         }
+    }
+
+    fn save_model_form(&mut self) -> bool {
+        let saved_vision = if let Some(name) = self.model_agent.as_deref() {
+            self.view
+                .agents
+                .iter()
+                .find(|agent| agent.name == name)
+                .is_some_and(|agent| agent.vision)
+        } else {
+            self.view.endpoint.vision
+        };
+        if !self.send(self.endpoint_command()) {
+            return false;
+        }
+        if self.model_vision != saved_vision {
+            let cmd = if let Some(name) = self.model_agent.as_ref() {
+                Command::SetAgentVision {
+                    name: name.clone(),
+                    vision: self.model_vision,
+                }
+            } else {
+                Command::SetEndpointVision {
+                    vision: self.model_vision,
+                }
+            };
+            return self.send(cmd);
+        }
+        true
+    }
+
+    fn toggle_model_vision(&mut self) {
+        if let Some(name) = self.model_agent.as_deref() {
+            let program = self
+                .view
+                .agents
+                .iter()
+                .find(|agent| agent.name == name)
+                .and_then(|agent| crate::harness::Program::parse(&agent.program))
+                .unwrap_or(crate::harness::Program::Builtin);
+            if !program.is_native() {
+                self.model_vision = false;
+                self.set_notice("image input requires a native harness (dsh, pi, codex, or opencode)");
+                return;
+            }
+        }
+        self.model_vision = !self.model_vision;
+        self.model_edited = true;
     }
 
     fn endpoint_fields_filled(&self) -> bool {
@@ -659,6 +713,9 @@ impl Board {
             KeyCode::Right if self.model_agent.is_some() && self.model_focus == 0 => {
                 self.cycle_model_protocol(true)
             }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.model_focus == 1 => {
+                self.toggle_model_vision()
+            }
             KeyCode::Up => {
                 self.model_focus = (self.model_focus + 2) % 3;
                 self.model_cursor = self.model_fields[self.model_focus].chars().count();
@@ -702,7 +759,9 @@ impl Board {
                     return;
                 }
                 let tested = self.endpoint_tested();
-                self.send(self.endpoint_command());
+                if !self.save_model_form() {
+                    return;
+                }
                 if self.model_agent.is_some() {
                     self.codex_optin_confirmed = false;
                     self.screen = Screen::Agent;
@@ -741,13 +800,14 @@ impl Board {
                         self.model_key_cleared = true;
                         self.set_notice("✗ the API key is empty");
                     } else {
-                        self.send(self.endpoint_command());
-                        self.send(Command::TestAgentModel {
-                            name: self.model_agent.clone().unwrap_or_default(),
-                        });
-                        self.notice = None;
-                        self.notice_ticks = 0;
-                        self.model_edited = false;
+                        if self.save_model_form() {
+                            self.send(Command::TestAgentModel {
+                                name: self.model_agent.clone().unwrap_or_default(),
+                            });
+                            self.notice = None;
+                            self.notice_ticks = 0;
+                            self.model_edited = false;
+                        }
                     }
                 }
                 Some('t') => {
@@ -758,13 +818,14 @@ impl Board {
                         // by a provider that never saw a request.
                         self.set_notice("✗ the API key is empty");
                     } else {
-                        self.send(self.endpoint_command());
-                        self.send(Command::TestEndpoint);
-                        // The save notice must not sit under a failed test: the test's
-                        // own line is the only verdict on this model.
-                        self.notice = None;
-                        self.notice_ticks = 0;
-                        self.model_edited = false;
+                        if self.save_model_form() {
+                            self.send(Command::TestEndpoint);
+                            // The save notice must not sit under a failed test: the test's
+                            // own line is the only verdict on this model.
+                            self.notice = None;
+                            self.notice_ticks = 0;
+                            self.model_edited = false;
+                        }
                     }
                 }
                 Some('e') => self.begin_edit(),

@@ -104,7 +104,7 @@ pub const TERMS_VERSION: u32 = 2;
 ///
 /// It stays inside what the product can observe and does not promise perfect shell
 /// interpretation or unconditional containment of detached processes.
-pub const WHATS_NEW: &str = "unified mid-run steering (g in TUI, --control --steer with steer/queue/redirect modes), upgraded pinned harnesses (Pi 1.8.0, Codex 0.174.0, OpenCode 2.4.5, DSH 0.2.2-rc.5), role-defined teams, UTF-8-safe paginated Forgejo reads, and local webhook wakes — existing v0.1.x/v0.2.x configs stay compatible";
+pub const WHATS_NEW: &str = "role-defined teams with per-role HarnessRuntime, agile mid-run steering, and opt-in multimodal image input (vision) across DSH, Pi, Codex, and OpenCode with TUI toggle and live 32x32 PNG vision probe — existing v0.1.x configs stay compatible";
 
 /// The terms the first-run screen shows, one short item each. They are the product's
 /// fixed words, in the first-time reader's language.
@@ -2198,6 +2198,7 @@ impl Inner {
         let saved_agent = self.settings.agent(&agent_name).cloned()?;
         let program = saved_agent.harness();
         let (protocol, base_url, model) = self.connection_for(&saved_agent)?;
+        let vision = self.vision_for(&saved_agent);
         let native = if program.is_native() {
             let installed = harness::installed(&self.options.data_root, program)?;
             Some(NativeRequest {
@@ -2208,6 +2209,7 @@ impl Inner {
                 protocol: protocol.id().to_owned(),
                 base_url: base_url.clone(),
                 model: model.clone(),
+                vision,
                 codex_sandbox: saved_agent.codex_sandbox.clone(),
             })
         } else {
@@ -2315,6 +2317,18 @@ impl Inner {
                 self.settings.endpoint.base_url(),
                 self.settings.endpoint.model.clone(),
             ))
+        }
+    }
+
+    /// Effective opt-in vision setting for one agent (`false` for the legacy built-in engine).
+    fn vision_for(&self, agent: &settings::AgentSettings) -> bool {
+        if agent.harness().is_native() {
+            agent
+                .provider()
+                .map(|provider| provider.vision)
+                .unwrap_or(self.settings.endpoint.vision)
+        } else {
+            false
         }
     }
 
@@ -2498,6 +2512,7 @@ impl Inner {
                 base_url: endpoint.base_url(),
                 protocol: endpoint.protocol().id().to_owned(),
                 model: endpoint.model.clone(),
+                vision: endpoint.vision,
             });
         }
         if program == Program::Codex {
@@ -2522,6 +2537,7 @@ impl Inner {
                 protocol: native.protocol,
                 base_url: native.base_url,
                 model: native.model,
+                vision: native.vision,
                 codex_sandbox: (!native.codex_sandbox.is_empty()).then_some(native.codex_sandbox),
             });
         }
@@ -2533,6 +2549,7 @@ impl Inner {
             protocol: Protocol::ChatCompletions.id().to_owned(),
             base_url: plan.endpoint,
             model: plan.model,
+            vision: false,
             codex_sandbox: None,
         })
     }
@@ -2546,6 +2563,7 @@ impl Inner {
             String::new(),
             String::new(),
         ));
+        let vision = self.vision_for(saved);
         Some(RunProgramView {
             program: program.id().to_owned(),
             label: program.label().to_owned(),
@@ -2562,6 +2580,7 @@ impl Inner {
                 .map(|(_, base, _)| base)
                 .unwrap_or_default(),
             model,
+            vision,
             codex_sandbox: (program == Program::Codex).then(|| {
                 if saved.codex_sandbox == "full-access" {
                     "full-access".to_owned()
@@ -3307,6 +3326,7 @@ impl EngineApi for Engine {
             base_url: inner.settings.endpoint.base_url(),
             protocol: inner.settings.endpoint.protocol().id().to_owned(),
             model: inner.settings.endpoint.model.clone(),
+            vision: inner.settings.endpoint.vision,
             key_present: inner.credential_key_present(),
             test: inner.endpoint_test.clone(),
         };
@@ -3426,6 +3446,11 @@ impl EngineApi for Engine {
                     .and_then(|saved| inner.connection_for(saved))
                     .map(|(_, _, model)| model)
                     .unwrap_or_else(|| inner.settings.endpoint.model.clone()),
+                vision: inner
+                    .settings
+                    .agent(&agent.name)
+                    .map(|saved| inner.vision_for(saved))
+                    .unwrap_or(false),
                 key_present: credentials::model_key(&inner.credentials, &agent.name).is_ok(),
                 model_test: inner
                     .agent_tests
@@ -3568,6 +3593,29 @@ impl EngineApi for Engine {
                 inner.note("the default connection is saved");
                 Ok(())
             }
+            Command::SetEndpointVision { vision } => {
+                inner.commit_settings(|settings| {
+                    settings.endpoint.vision = vision;
+                    Ok(())
+                })?;
+                inner.endpoint_test = EndpointTest::NotRun;
+                let inheriting: Vec<String> = inner
+                    .settings
+                    .agents
+                    .iter()
+                    .filter(|saved| saved.provider.is_none())
+                    .map(|saved| saved.name.clone())
+                    .collect();
+                for name in inheriting {
+                    inner.agent_tests.remove(&name);
+                }
+                inner.note(if vision {
+                    "image input enabled on the default connection"
+                } else {
+                    "image input disabled on the default connection"
+                });
+                Ok(())
+            }
             Command::SetAgentProgram {
                 name,
                 program,
@@ -3616,6 +3664,7 @@ impl EngineApi for Engine {
                                 .id()
                                 .to_owned(),
                             model: endpoint.model.clone(),
+                            vision: endpoint.vision,
                         });
                     }
                     let chosen = requested
@@ -3630,6 +3679,8 @@ impl EngineApi for Engine {
                     if let Some(provider) = saved.provider.as_mut() {
                         provider.protocol = chosen.id().to_owned();
                     }
+                } else if let Some(provider) = saved.provider.as_mut() {
+                    provider.vision = false;
                 }
                 if program != Program::Codex {
                     saved.codex_sandbox.clear();
@@ -3727,10 +3778,20 @@ impl EngineApi for Engine {
                 let Some(saved) = next.agent_mut(&name) else {
                     return Err(format!("there is no agent named `{name}`"));
                 };
+                let existing_vision = saved
+                    .provider
+                    .as_ref()
+                    .map(|p| p.vision)
+                    .unwrap_or(inner.settings.endpoint.vision);
                 saved.provider = Some(settings::AgentProvider {
                     base_url: base,
                     protocol: protocol.id().to_owned(),
                     model,
+                    vision: if current_program == Some(Program::Builtin) {
+                        false
+                    } else {
+                        existing_vision
+                    },
                 });
                 if let Err(error) = next.save(&inner.settings_path) {
                     return Err(format!(
@@ -3807,6 +3868,61 @@ impl EngineApi for Engine {
                     ));
                 } else {
                     inner.note(format!("`{name}`'s connection is saved for its next run"));
+                }
+                Ok(())
+            }
+            Command::SetAgentVision { name, vision } => {
+                let Some(index) = inner.agent_index(&name) else {
+                    return Err(format!("there is no agent named `{name}`"));
+                };
+                let program = inner
+                    .settings
+                    .agent(&name)
+                    .map(|saved| saved.harness())
+                    .unwrap_or(Program::Builtin);
+                if vision && !program.is_native() {
+                    return Err(
+                        "image input requires a native harness (dsh, pi, codex, or opencode); the built-in engine is text-only"
+                            .to_owned(),
+                    );
+                }
+                let endpoint = inner.settings.endpoint.clone();
+                let has_provider = inner
+                    .settings
+                    .agent(&name)
+                    .is_some_and(|saved| saved.provider.is_some());
+                if !has_provider && !endpoint.configured() {
+                    return Err(
+                        "set the default connection first, then change image input".to_owned()
+                    );
+                }
+                inner.commit_settings(|settings| {
+                    let Some(saved) = settings.agent_mut(&name) else {
+                        return Err(format!("there is no agent named `{name}`"));
+                    };
+                    if let Some(provider) = saved.provider.as_mut() {
+                        provider.vision = vision;
+                    } else if program.is_native() {
+                        saved.provider = Some(settings::AgentProvider {
+                            base_url: endpoint.base_url(),
+                            protocol: endpoint.protocol().id().to_owned(),
+                            model: endpoint.model.clone(),
+                            vision,
+                        });
+                    }
+                    Ok(())
+                })?;
+                inner.agent_tests.remove(&name);
+                if inner.agents[index].running.is_some() {
+                    inner.note(format!(
+                        "`{name}` image input {}; takes effect on the next run",
+                        if vision { "enabled" } else { "disabled" }
+                    ));
+                } else {
+                    inner.note(format!(
+                        "`{name}` image input {}",
+                        if vision { "enabled" } else { "disabled" }
+                    ));
                 }
                 Ok(())
             }
@@ -3980,6 +4096,7 @@ impl EngineApi for Engine {
                     .map(|provider| provider.model.clone())
                     .filter(|model| !model.trim().is_empty())
                     .unwrap_or_else(|| inner.settings.endpoint.model.clone());
+                let vision = inner.vision_for(&saved);
                 if base_url.trim().is_empty() || model.trim().is_empty() {
                     return Err("the API address and model are both needed".to_owned());
                 }
@@ -3993,21 +4110,26 @@ impl EngineApi for Engine {
                 let inner_arc = Arc::clone(&self.inner);
                 drop(inner);
                 std::thread::spawn(move || {
-                    let result = crate::model::probe_agent(
+                    let result = crate::model::probe_agent_with_vision(
                         program,
                         protocol,
                         &base_url,
                         &model,
                         &key,
+                        vision,
                         crate::model::PROBE_TIMEOUT,
                     )
-                    .map_err(|error| plain_endpoint_failure(&error, &model));
+                    .map_err(|error| plain_vision_probe_failure(&error, &model, vision));
                     if let Ok(mut inner) = inner_arc.lock() {
                         inner.agent_tests.insert(
                             name,
                             match result {
                                 Ok(_) => EndpointTest::Passed {
-                                    answer: "the model called a tool".to_owned(),
+                                    answer: if vision {
+                                        "the model called a tool (vision verified)".to_owned()
+                                    } else {
+                                        "the model called a tool".to_owned()
+                                    },
                                 },
                                 Err(reason) => EndpointTest::Failed { reason },
                             },
@@ -4027,10 +4149,11 @@ impl EngineApi for Engine {
                     String::new()
                 };
                 let model = inner.settings.endpoint.model.clone();
+                let vision = inner.settings.endpoint.vision;
                 let credentials = inner.credentials.clone();
                 drop(inner);
                 std::thread::spawn(move || {
-                    endpoint_test_job(inner_arc, endpoint, model, credentials);
+                    endpoint_test_job(inner_arc, endpoint, model, vision, credentials);
                 });
                 Ok(())
             }
@@ -5698,6 +5821,7 @@ fn session_job(
             protocol,
             &native.base_url,
             &native.model,
+            native.vision,
             &native.codex_sandbox,
             &effective_perms,
             &request.role.env,
@@ -5725,6 +5849,7 @@ fn session_job(
             protocol: native.protocol.clone(),
             base_url: native.base_url.clone(),
             model: native.model.clone(),
+            vision: native.vision,
             codex_sandbox: native.codex_sandbox.clone(),
             timeout_secs: request.timeout_secs,
             idle_secs: runtime_idle_secs,
@@ -6298,6 +6423,7 @@ fn endpoint_test_job(
     inner: Arc<Mutex<Inner>>,
     endpoint: String,
     model: String,
+    vision: bool,
     credentials: PathBuf,
 ) {
     let result: Result<crate::model::Reply, String> = match credentials::model_key(&credentials, "")
@@ -6309,14 +6435,19 @@ fn endpoint_test_job(
                 api_key,
                 timeout: crate::model::PROBE_TIMEOUT,
             };
-            crate::model::probe(&config).map_err(|error| plain_endpoint_failure(&error, &model))
+            crate::model::probe_with_vision(&config, vision)
+                .map_err(|error| plain_vision_probe_failure(&error, &model, vision))
         }
         Err(_) => Err("the API key was refused".to_owned()),
     };
     if let Ok(mut inner) = inner.lock() {
         inner.endpoint_test = match result {
             Ok(_) => EndpointTest::Passed {
-                answer: "the model answered".to_owned(),
+                answer: if vision {
+                    "the model answered (vision verified)".to_owned()
+                } else {
+                    "the model answered".to_owned()
+                },
             },
             Err(reason) => EndpointTest::Failed { reason },
         };
@@ -6328,6 +6459,29 @@ fn endpoint_test_job(
 /// the first clause of its own message. No raw body or engine word reaches the person.
 fn plain_endpoint_failure(error: &crate::model::ModelError, model: &str) -> String {
     crate::model::failure_words(error, model)
+}
+
+fn plain_vision_probe_failure(
+    error: &crate::model::ModelError,
+    model: &str,
+    vision: bool,
+) -> String {
+    let base = plain_endpoint_failure(error, model);
+    if !vision {
+        return base;
+    }
+    let image_rejected = matches!(
+        error,
+        crate::model::ModelError::Server {
+            status: 400 | 422,
+            ..
+        }
+    );
+    if image_rejected {
+        format!("{base} — disable image input if this model is text-only")
+    } else {
+        base
+    }
 }
 
 fn sentence(error: &impl std::fmt::Display) -> String {
@@ -7834,6 +7988,7 @@ mod tests {
             base_url: "http://127.0.0.1:9/v1".to_owned(),
             protocol: "responses".to_owned(),
             model: "lab-codex".to_owned(),
+            vision: false,
         });
         let clock = Arc::new(FakeClock::new());
         let fake = Arc::new(FakeSpawner::new());
@@ -8705,6 +8860,7 @@ mod tests {
             base_url: base,
             protocol: "responses".to_owned(),
             model: "lab-chat-1".to_owned(),
+            vision: false,
         });
         settings
             .save(&settings::path_in(
@@ -8770,6 +8926,7 @@ mod tests {
             base_url: base,
             protocol: "responses".to_owned(),
             model: "lab-chat-1".to_owned(),
+            vision: false,
         });
         settings
             .save(&settings::path_in(

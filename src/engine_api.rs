@@ -167,6 +167,9 @@ pub struct RunProgramView {
     pub base_url: String,
     /// Model id.
     pub model: String,
+    /// Whether multimodal image input is enabled for this run.
+    #[serde(default)]
+    pub vision: bool,
     /// Codex sandbox mode (`native` or `full-access`), when relevant.
     pub codex_sandbox: Option<String>,
 }
@@ -272,6 +275,9 @@ pub struct AgentView {
     pub base_url: String,
     /// The selected model id.
     pub model: String,
+    /// Whether opt-in multimodal image input is enabled for this agent.
+    #[serde(default)]
+    pub vision: bool,
     /// Whether a key is available for this agent (its own or the shared one).
     pub key_present: bool,
     /// The newest per-agent connection test, when one was run on this form.
@@ -362,6 +368,9 @@ pub struct EndpointView {
     /// The connection protocol word.
     pub protocol: String,
     pub model: String,
+    /// Whether opt-in multimodal image input is enabled on the shared default endpoint.
+    #[serde(default)]
+    pub vision: bool,
     pub key_present: bool,
     pub test: EndpointTest,
 }
@@ -415,6 +424,10 @@ pub enum Command {
         model: String,
         key: Option<String>,
     },
+    /// Toggle opt-in multimodal image input on the shared default endpoint.
+    SetEndpointVision {
+        vision: bool,
+    },
     /// Select one agent's program. Native selection snapshots the default
     /// connection the first time; it never changes another agent.
     SetAgentProgram {
@@ -432,6 +445,11 @@ pub enum Command {
         protocol: String,
         model: String,
         key: Option<String>,
+    },
+    /// Toggle opt-in multimodal image input for one agent (native harnesses only).
+    SetAgentVision {
+        name: String,
+        vision: bool,
     },
     /// Set the explicit Codex compatibility sandbox choice for one agent.
     SetAgentCodexSandbox {

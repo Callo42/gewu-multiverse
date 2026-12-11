@@ -1296,4 +1296,45 @@ mod tests {
         assert!(!names.contains_key("request_user_input"));
         assert!(!names.contains_key("mcp__gewu_forgejo__request_user_input"));
     }
+
+    #[test]
+    fn flatten_request_preserves_multimodal_input_image_in_tool_output() {
+        let img_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mNwaDhAU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAC3AAFvHRxC+AAAAAElFTkSuQmCC";
+        let mut body = json!({
+            "tools": [{
+                "type": "namespace",
+                "name": "mcp__ext",
+                "tools": [{
+                    "type": "function",
+                    "name": "read_image",
+                    "parameters": {"type": "object"}
+                }]
+            }],
+            "input": [
+                {
+                    "type": "function_call",
+                    "namespace": "mcp__ext",
+                    "name": "read_image",
+                    "call_id": "call_img_1",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_img_1",
+                    "output": [
+                        {"type": "input_text", "text": "screenshot"},
+                        {"type": "input_image", "image_url": img_url, "detail": "original"}
+                    ]
+                }
+            ]
+        });
+        let names = flatten_request(&mut body);
+        assert!(names.contains_key("mcp__ext__read_image"));
+        assert_eq!(body["input"][0]["name"], "mcp__ext__read_image");
+        assert_eq!(body["input"][1]["type"], "function_call_output");
+        assert_eq!(body["input"][1]["output"][0]["type"], "input_text");
+        assert_eq!(body["input"][1]["output"][1]["type"], "input_image");
+        assert_eq!(body["input"][1]["output"][1]["image_url"], img_url);
+        assert_eq!(body["input"][1]["output"][1]["detail"], "original");
+    }
 }

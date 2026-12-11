@@ -2797,16 +2797,16 @@ fn draw_model(board: &mut Board, buf: &mut Buffer, area: Rect) {
     // At the 72x18 floor the form drops the blank row between fields so a failed
     // test can keep three rows: the provider's sentence and its action. Hiding the
     // example or the action would be worse than losing the breathing room.
-    let field_gap = if content_h >= 22 {
+    let field_gap = if content_h >= 24 {
         3
-    } else if content_h <= 15 {
+    } else if content_h <= 16 {
         0
     } else {
         1
     };
     // The test line gets real rows, not one: the provider's whole answer wraps to
     // what the form can hold, and at 80x24 that is the whole refusal (F-07).
-    let form_height = (10 + 2 * field_gap + 2 + 6).min(content_h);
+    let form_height = (11 + 2 * field_gap + 2 + 6).min(content_h);
     let form = Rect::new(
         inner.x + inner.width.saturating_sub(form_width) / 2,
         content_origin(content_top, content_h, form_height),
@@ -2894,6 +2894,42 @@ fn draw_model(board: &mut Board, buf: &mut Buffer, area: Rect) {
                 y,
                 &text_util::ellipsize(&text, form.width.saturating_sub(4) as usize),
                 theme::fg(theme::MUTED),
+            );
+            y += 1;
+        }
+        if index == 1 {
+            let builtin_agent = board.model_agent.as_deref().is_some_and(|name| {
+                board
+                    .view
+                    .agents
+                    .iter()
+                    .find(|agent| agent.name == name)
+                    .and_then(|agent| crate::harness::Program::parse(&agent.program))
+                    .is_some_and(|program| !program.is_native())
+            });
+            let (vision_text, vision_style) = if builtin_agent {
+                (
+                    "image input: off (native harness required)".to_owned(),
+                    theme::fg(theme::MUTED),
+                )
+            } else if board.model_vision {
+                (
+                    "image input: on   ←→ toggle".to_owned(),
+                    theme::bold(theme::RUNNING),
+                )
+            } else {
+                (
+                    "image input: off   ←→ toggle".to_owned(),
+                    theme::fg(theme::MUTED),
+                )
+            };
+            text_util::put(
+                buf,
+                form,
+                form.x + 2,
+                y,
+                &text_util::ellipsize(&vision_text, form.width.saturating_sub(4) as usize),
+                vision_style,
             );
             y += 1;
         }
@@ -3159,7 +3195,11 @@ fn draw_agent(board: &mut Board, buf: &mut Buffer, area: Rect) {
         draw_home(board, buf, area, false);
         return;
     };
-    let agent_title = format!("{} · {}", agent.name, agent.program_label);
+    let agent_title = if agent.vision {
+        format!("{} · {} · vision", agent.name, agent.program_label)
+    } else {
+        format!("{} · {}", agent.name, agent.program_label)
+    };
     draw_outer(buf, area, &agent_title);
     let inner = inner(area);
     let notice_width = inner.width.saturating_sub(2) as usize;
@@ -3938,13 +3978,14 @@ fn draw_program(board: &mut Board, buf: &mut Buffer, area: Rect) {
             // 80 columns the old line spent its width on half an address and cut the
             // model before the person could read it. At the 72 floor the version and
             // protocol step aside so the program, model and opt-out state all stay.
+            let vision = if view.vision { " · vision" } else { "" };
             if narrow {
-                format!("{} · {}{}", view.label, view.model, sandbox)
+                format!("{} · {}{}{}", view.label, view.model, vision, sandbox)
             } else {
                 let host = status::host_of(&view.base_url);
                 format!(
-                    "{} {} · {} · {} @ {}{}",
-                    view.label, version, view.protocol, view.model, host, sandbox
+                    "{} {} · {} · {} @ {}{}{}",
+                    view.label, version, view.protocol, view.model, host, vision, sandbox
                 )
             }
         };
@@ -3984,21 +4025,33 @@ fn draw_program(board: &mut Board, buf: &mut Buffer, area: Rect) {
         {
             describe(next)
         } else if narrow {
+            let vision = if agent.vision && program.is_native() {
+                " · vision"
+            } else {
+                ""
+            };
             format!(
-                "{} · {} · {} · {}",
-                program.label(),
-                state,
-                protocol.label(),
-                agent.model
-            )
-        } else {
-            format!(
-                "{} {} · {} · {} @ {}",
+                "{} · {} · {} · {}{}",
                 program.label(),
                 state,
                 protocol.label(),
                 agent.model,
-                status::host_of(&agent.base_url)
+                vision
+            )
+        } else {
+            let vision = if agent.vision && program.is_native() {
+                " · vision"
+            } else {
+                ""
+            };
+            format!(
+                "{} {} · {} · {} @ {}{}",
+                program.label(),
+                state,
+                protocol.label(),
+                agent.model,
+                status::host_of(&agent.base_url),
+                vision
             )
         };
         let active_word = if matches!(agent.session, SessionState::Running { .. }) {
@@ -4650,6 +4703,7 @@ mod program_view_tests {
                 protocol: "responses".to_owned(),
                 base_url: "http://127.0.0.1:9/v1".to_owned(),
                 model: "active-model".to_owned(),
+                vision: false,
                 codex_sandbox: Some("full-access".to_owned()),
             });
             board.view.agents[0].next_program = Some(RunProgramView {
@@ -4659,6 +4713,7 @@ mod program_view_tests {
                 protocol: "responses".to_owned(),
                 base_url: "http://127.0.0.1:9/v1".to_owned(),
                 model: "next-model".to_owned(),
+                vision: false,
                 codex_sandbox: Some("native".to_owned()),
             });
             let mut terminal = Terminal::new(TestBackend::new(width, 24)).expect("terminal");

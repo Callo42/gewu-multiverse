@@ -408,39 +408,300 @@ fn redact_native(secret: &Secret, text: &str) -> String {
     out
 }
 
-fn redact_native_line(secret: &Secret, line: &str, carry: &mut String) -> String {
-    let plain = secret.expose();
-    let suffix_prefix = plain
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(plain.len()))
-        .filter(|index| *index >= 4 && *index <= line.len())
-        .any(|index| line.ends_with(&plain[..index]));
-    if suffix_prefix {
-        // Withhold the whole line until the following fragment can be checked.
-        carry.push_str(line);
+/// Streaming per-line secret redactor that preserves valid multi-megabyte JSON
+/// event lines verbatim while blocking secrets split across 2+ lines across ALL
+/// `Secret::redaction_patterns()` forms (primary key, `Secret::also` extra
+/// credentials, JSON-escaped, URL-percent-encoded, and Base64).
+///
+/// A pending withheld fragment is NEVER merged onto an unrelated subsequent
+/// physical line: if the next line diverges (including a multi-MB JSON event),
+/// the withheld fragment is emitted separately with its trailing partial prefix
+/// redacted and the new line is processed independently with zero copying into
+/// `withheld`.
+#[derive(Default)]
+struct NativeLineRedactor {
+    /// Raw text withheld because it currently ends with a `>= 4`-byte proper
+    /// prefix of a known secret pattern.
+    withheld: String,
+    /// Rolling raw tail (at most `max_pattern_len - 1`, capped at 256 chars) of
+    /// already-emitted text, used solely to detect secrets that start with a
+    /// short prefix at the end of an earlier emitted line and finish on a later
+    /// line, without ever duplicating previous-line bytes into the new line.
+    prev_tail: String,
+}
+
+fn redact_with_patterns(text: &str, patterns: &[String]) -> String {
+    let mut out = text.to_owned();
+    for pat in patterns {
+        if out.contains(pat.as_str()) {
+            out = out.replace(pat.as_str(), crate::credentials::REDACTED);
+        }
+    }
+    out
+}
+
+/// Length in bytes of the longest `>= 4`-byte proper prefix of any pattern in
+/// `patterns` that matches a suffix of `text`, or `0` if none.
+fn trailing_proper_prefix_len(text: &str, patterns: &[String]) -> usize {
+    let mut best = 0usize;
+    for pat in patterns {
+        let max_len = pat.len().saturating_sub(1).min(text.len());
+        if max_len < 4 {
+            continue;
+        }
+        for (idx, _) in pat.char_indices() {
+            if idx >= 4 && idx <= max_len && text.ends_with(&pat[..idx]) {
+                best = best.max(idx);
+            }
+        }
+    }
+    best
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.is_empty() {
         return String::new();
     }
-    let combined = format!("{carry}{line}");
-    let redacted = redact_native(secret, &combined);
-    // Keep a bounded tail so a secret split across two native stdout lines is
-    // removed when the second half arrives. Only the new suffix is persisted.
-    *carry = combined
-        .chars()
-        .rev()
-        .take(256)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    let mut cut = redacted
-        .len()
-        .saturating_sub(line.len())
-        .min(redacted.len());
-    while cut < redacted.len() && !redacted.is_char_boundary(cut) {
-        cut += 1;
+    let mut start = text.len();
+    let mut count = 0usize;
+    for (idx, _) in text.char_indices().rev() {
+        start = idx;
+        count += 1;
+        if count == max_chars {
+            break;
+        }
     }
-    redacted[cut..].to_owned()
+    text[start..].to_owned()
+}
+
+fn head_bytes_floor(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn tail_bytes_ceil(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+/// Find the earliest start (in `prefix`) and furthest end (in `suffix`) of any
+/// pattern in `patterns` that strictly straddles the boundary between `prefix`
+/// and `suffix` (`start < prefix.len()` and `end > prefix.len()`).
+fn straddling_match(prefix: &str, suffix_head: &str, patterns: &[String]) -> Option<(usize, usize)> {
+    if prefix.is_empty() || suffix_head.is_empty() {
+        return None;
+    }
+    let boundary = format!("{prefix}{suffix_head}");
+    let split = prefix.len();
+    let mut best_start: Option<usize> = None;
+    let mut best_consumed = 0usize;
+    for pat in patterns {
+        let mut search_from = 0usize;
+        while let Some(rel) = boundary[search_from..].find(pat.as_str()) {
+            let start = search_from + rel;
+            let end = start + pat.len();
+            if start < split && end > split {
+                best_start = Some(best_start.map_or(start, |cur| cur.min(start)));
+                best_consumed = best_consumed.max(end - split);
+            }
+            search_from = start + 1;
+            while search_from < boundary.len() && !boundary.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+    }
+    best_start.map(|s| (s, best_consumed))
+}
+
+impl NativeLineRedactor {
+    /// Maximum bytes buffered in `withheld` before forcing a safe prefix-redacted flush.
+    const MAX_WITHHELD_BYTES: usize = 64 * 1024;
+
+    /// Process one native stdout/stderr line. Returns zero, one, or two physical
+    /// output lines:
+    /// - `[]` when the line is withheld pending disambiguation of a split secret;
+    /// - `[line]` for ordinary lines or completed split secrets;
+    /// - `[flushed_withheld, line]` when a pending withheld prefix diverges from
+    ///   a new physical event (preserving valid multi-MB JSON on `line`).
+    fn push_line(&mut self, secret: &Secret, line: &str) -> Vec<String> {
+        let patterns = secret.redaction_patterns();
+        if patterns.is_empty() {
+            return vec![line.to_owned()];
+        }
+        let max_pat_bytes = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+        let max_tail_chars = patterns
+            .iter()
+            .map(|p| p.chars().count().saturating_sub(1))
+            .max()
+            .unwrap_or(0)
+            .min(256);
+
+        let mut emitted = Vec::new();
+
+        if !self.withheld.is_empty() {
+            // Blank line between split fragments stays withheld without flushing.
+            if line.is_empty() {
+                return emitted;
+            }
+
+            // Build only a bounded suffix window of `(prev_tail + withheld)` plus a
+            // bounded prefix window of `line` (never copying a multi-MB `line`).
+            let raw_ctx = if self.withheld.len() >= max_pat_bytes || self.prev_tail.is_empty() {
+                tail_bytes_ceil(&self.withheld, max_pat_bytes).to_owned()
+            } else {
+                let mut s = String::with_capacity(self.prev_tail.len() + self.withheld.len());
+                s.push_str(&self.prev_tail);
+                s.push_str(&self.withheld);
+                tail_bytes_ceil(&s, max_pat_bytes).to_owned()
+            };
+            let head = head_bytes_floor(line, max_pat_bytes);
+
+            // 1. Does `line` complete a secret strictly straddling the withheld/line boundary?
+            if let Some((ctx_start, line_consumed)) = straddling_match(&raw_ctx, head, &patterns) {
+                let withheld_raw = std::mem::take(&mut self.withheld);
+                let tail_in_withheld = raw_ctx.len().saturating_sub(ctx_start);
+                let keep_withheld = withheld_raw.len().saturating_sub(tail_in_withheld);
+                let mut merged = String::with_capacity(
+                    keep_withheld
+                        + crate::credentials::REDACTED.len()
+                        + line.len().saturating_sub(line_consumed),
+                );
+                merged.push_str(&redact_with_patterns(
+                    &withheld_raw[..keep_withheld],
+                    &patterns,
+                ));
+                merged.push_str(crate::credentials::REDACTED);
+                let rest = &line[line_consumed..];
+                let rest_redacted = redact_with_patterns(rest, &patterns);
+                merged.push_str(&rest_redacted);
+                self.prev_tail = tail_chars(&merged, max_tail_chars);
+                emitted.push(merged);
+                return emitted;
+            }
+
+            // 2. Does a short `line` genuinely continue a `>= 4`-byte proper prefix
+            //    that started inside `raw_ctx`? (e.g., 3-line split middle fragment).
+            if line.len() < max_pat_bytes
+                && self.withheld.len().saturating_add(line.len()) < Self::MAX_WITHHELD_BYTES
+            {
+                let joined = format!("{raw_ctx}{line}");
+                let pfx = trailing_proper_prefix_len(&joined, &patterns);
+                if pfx >= 4 && joined.len().saturating_sub(pfx) < raw_ctx.len() {
+                    self.withheld.push_str(line);
+                    return emitted;
+                }
+            }
+
+            // 3. Divergence: `line` is a separate physical event (e.g. a normal line or a
+            //    multi-MB JSON event). Flush `withheld` separately with its trailing partial
+            //    prefix redacted, then process `line` independently with zero merging!
+            if let Some(flushed) = self.flush_withheld(&patterns, max_pat_bytes) {
+                emitted.push(flushed);
+            }
+        }
+
+        // Ordinary (including multi-MB) line path when `self.withheld` is empty.
+        if !self.prev_tail.is_empty() && !line.is_empty() {
+            let head = head_bytes_floor(line, max_pat_bytes);
+            if let Some((_, line_consumed)) = straddling_match(&self.prev_tail, head, &patterns) {
+                let mut out = String::with_capacity(
+                    crate::credentials::REDACTED.len() + line.len().saturating_sub(line_consumed),
+                );
+                out.push_str(crate::credentials::REDACTED);
+                out.push_str(&redact_with_patterns(&line[line_consumed..], &patterns));
+                self.prev_tail = tail_chars(&out, max_tail_chars);
+                emitted.push(out);
+                return emitted;
+            }
+            if line.len() < max_pat_bytes {
+                let joined = format!("{}{}", self.prev_tail, line);
+                let pfx = trailing_proper_prefix_len(&joined, &patterns);
+                if pfx >= 4 && joined.len().saturating_sub(pfx) < self.prev_tail.len() {
+                    self.withheld.push_str(line);
+                    return emitted;
+                }
+            }
+        }
+
+        // Check only the last `max_pat_bytes` bytes of `line` so multi-MB lines stay O(1).
+        let line_tail = tail_bytes_ceil(line, max_pat_bytes);
+        if line.len() < Self::MAX_WITHHELD_BYTES
+            && trailing_proper_prefix_len(line_tail, &patterns) >= 4
+        {
+            self.withheld.push_str(line);
+            return emitted;
+        }
+
+        // Standard emission: never truncates or alters valid JSON; keeps rolling raw tail
+        // so any subsequent continuation line is caught via `prev_tail`.
+        let out = redact_with_patterns(line, &patterns);
+        if out.len() != line.len() {
+            self.prev_tail = tail_chars(&out, max_tail_chars);
+        } else if line.len() < max_pat_bytes && !self.prev_tail.is_empty() {
+            let mut combined = String::with_capacity(self.prev_tail.len() + line.len());
+            combined.push_str(&self.prev_tail);
+            combined.push_str(line);
+            self.prev_tail = tail_chars(&combined, max_tail_chars);
+        } else {
+            self.prev_tail = tail_chars(line, max_tail_chars);
+        }
+        emitted.push(out);
+        emitted
+    }
+
+    fn flush_withheld(&mut self, patterns: &[String], max_pat_bytes: usize) -> Option<String> {
+        if self.withheld.is_empty() {
+            return None;
+        }
+        let raw = std::mem::take(&mut self.withheld);
+        let mut out = redact_with_patterns(&raw, patterns);
+        // Scrub any trailing partial prefix (either solely within `out` or straddling
+        // `self.prev_tail` + `out`) so a diverged/EOF withheld fragment never leaks a
+        // partial secret prefix.
+        let mut scrub_len = trailing_proper_prefix_len(tail_bytes_ceil(&out, max_pat_bytes), patterns);
+        if !self.prev_tail.is_empty() && out.len() < max_pat_bytes {
+            let joined = format!("{}{}", self.prev_tail, out);
+            let pfx = trailing_proper_prefix_len(&joined, patterns);
+            if pfx >= 4 && joined.len().saturating_sub(pfx) < self.prev_tail.len() {
+                scrub_len = scrub_len.max(out.len());
+            }
+        }
+        if scrub_len > 0 {
+            let keep = out.len().saturating_sub(scrub_len);
+            out.truncate(keep);
+            out.push_str(crate::credentials::REDACTED);
+        }
+        self.prev_tail.clear();
+        Some(out)
+    }
+
+    /// Flush any withheld text at stream EOF, redacting any trailing partial
+    /// secret prefix so neither raw secret fragments nor non-secret text are
+    /// lost at EOF.
+    fn finish(&mut self, secret: &Secret) -> Option<String> {
+        if self.withheld.is_empty() {
+            return None;
+        }
+        let patterns = secret.redaction_patterns();
+        if patterns.is_empty() {
+            self.prev_tail.clear();
+            return Some(std::mem::take(&mut self.withheld));
+        }
+        let max_pat_bytes = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+        self.flush_withheld(&patterns, max_pat_bytes)
+    }
 }
 
 /// The facts the product reads from the native stream.
@@ -748,7 +1009,7 @@ pub(super) fn run(
     // catalog keeps Codex's own instructions but pins the tool surface to direct
     // function tools, which is the surface the bridge presents.
     if program == Program::Codex && protocol == Protocol::Responses {
-        match write_codex_catalog(&files, &native.model) {
+        match write_codex_catalog(&files, &native.model, native.vision) {
             Ok(Some(path)) => {
                 files.model_catalog = Some(path);
                 log.line("Codex model metadata: direct function tools");
@@ -945,40 +1206,42 @@ pub(super) fn run(
     }
     drop(tx);
 
-    let mut stdout_carry = String::new();
-    let mut stderr_carry = String::new();
+    let mut stdout_redactor = NativeLineRedactor::default();
+    let mut stderr_redactor = NativeLineRedactor::default();
     let mut status = None;
     while status.is_none() {
         while let Ok((is_stdout, line)) = rx.try_recv() {
             if is_stdout {
-                let cleaned = redact_native_line(secret, &line, &mut stdout_carry);
-                if let Err(error) = writeln!(event_file, "{cleaned}") {
-                    log.line(&format!(
-                        "the native event record cannot be written: {error}"
-                    ));
-                }
-                handle_event(
-                    &cleaned,
-                    program,
-                    &mut state,
-                    &mut tool_index,
-                    plan,
-                    transcript,
-                    log,
-                );
-                write_progress(shell, &state, &mut progress_written, log);
-            } else {
-                let cleaned = redact_native_line(secret, &line, &mut stderr_carry);
-                if !cleaned.trim().is_empty() {
-                    if stderr_lines.len() < 64 {
-                        stderr_lines.push(cleaned.clone());
+                for cleaned in stdout_redactor.push_line(secret, &line) {
+                    if let Err(error) = writeln!(event_file, "{cleaned}") {
+                        log.line(&format!(
+                            "the native event record cannot be written: {error}"
+                        ));
                     }
-                    log.block(&cleaned);
-                    // Codex's JSON stream is silent about a retry that recovers, but
-                    // its own warning names the status. Surface that temporary fact
-                    // while it is happening; it never decides the run's ending.
-                    if state.outcome.observe_retry_text(&cleaned) {
-                        write_progress(shell, &state, &mut progress_written, log);
+                    handle_event(
+                        &cleaned,
+                        program,
+                        &mut state,
+                        &mut tool_index,
+                        plan,
+                        transcript,
+                        log,
+                    );
+                    write_progress(shell, &state, &mut progress_written, log);
+                }
+            } else {
+                for cleaned in stderr_redactor.push_line(secret, &line) {
+                    if !cleaned.trim().is_empty() {
+                        if stderr_lines.len() < 64 {
+                            stderr_lines.push(cleaned.clone());
+                        }
+                        log.block(&cleaned);
+                        // Codex's JSON stream is silent about a retry that recovers, but
+                        // its own warning names the status. Surface that temporary fact
+                        // while it is happening; it never decides the run's ending.
+                        if state.outcome.observe_retry_text(&cleaned) {
+                            write_progress(shell, &state, &mut progress_written, log);
+                        }
                     }
                 }
             }
@@ -996,29 +1259,51 @@ pub(super) fn run(
     }
     // Drain lines that were already in the pipe when the process exited.
     while let Ok((is_stdout, line)) = rx.recv_timeout(Duration::from_millis(200)) {
-        let cleaned = if is_stdout {
-            redact_native_line(secret, &line, &mut stdout_carry)
-        } else {
-            redact_native_line(secret, &line, &mut stderr_carry)
-        };
         if is_stdout {
-            let _ = writeln!(event_file, "{cleaned}");
-            handle_event(
-                &cleaned,
-                program,
-                &mut state,
-                &mut tool_index,
-                plan,
-                transcript,
-                log,
-            );
-            write_progress(shell, &state, &mut progress_written, log);
-        } else if !cleaned.trim().is_empty() {
-            if stderr_lines.len() < 64 {
-                stderr_lines.push(cleaned.clone());
+            for cleaned in stdout_redactor.push_line(secret, &line) {
+                let _ = writeln!(event_file, "{cleaned}");
+                handle_event(
+                    &cleaned,
+                    program,
+                    &mut state,
+                    &mut tool_index,
+                    plan,
+                    transcript,
+                    log,
+                );
+                write_progress(shell, &state, &mut progress_written, log);
             }
-            log.block(&cleaned);
+        } else {
+            for cleaned in stderr_redactor.push_line(secret, &line) {
+                if !cleaned.trim().is_empty() {
+                    if stderr_lines.len() < 64 {
+                        stderr_lines.push(cleaned.clone());
+                    }
+                    log.block(&cleaned);
+                }
+            }
         }
+    }
+    if let Some(cleaned) = stdout_redactor.finish(secret) {
+        let _ = writeln!(event_file, "{cleaned}");
+        handle_event(
+            &cleaned,
+            program,
+            &mut state,
+            &mut tool_index,
+            plan,
+            transcript,
+            log,
+        );
+        write_progress(shell, &state, &mut progress_written, log);
+    }
+    if let Some(cleaned) = stderr_redactor.finish(secret)
+        && !cleaned.trim().is_empty()
+    {
+        if stderr_lines.len() < 64 {
+            stderr_lines.push(cleaned.clone());
+        }
+        log.block(&cleaned);
     }
 
     if let Some(pushed) = crate::workspace::pushed_during(&push_watch) {
@@ -1201,11 +1486,11 @@ fn run_via_resident_runtime(
     let mut state = NativeState::new(program);
     let mut stderr_lines: Vec<String> = Vec::new();
     let mut progress_written = String::new();
-    let mut stdout_carry = String::new();
-    let mut stderr_carry = String::new();
+    let mut stdout_redactor = NativeLineRedactor::default();
+    let mut stderr_redactor = NativeLineRedactor::default();
 
     let prompt_text = String::from_utf8_lossy(instruction).into_owned();
-    let turn_outcome = crate::harness_runtime::execute_on_runtime(
+    let turn_outcome_result = crate::harness_runtime::execute_on_runtime(
         socket,
         cookie,
         &plan.run_id,
@@ -1216,28 +1501,30 @@ fn run_via_resident_runtime(
         &counter_path,
         |output| match output {
             crate::harness_runtime::RuntimeOutput::Event(line) => {
-                let cleaned = redact_native_line(secret, line, &mut stdout_carry);
-                let _ = writeln!(event_file, "{cleaned}");
-                handle_event(
-                    &cleaned,
-                    program,
-                    &mut state,
-                    &mut tool_index,
-                    plan,
-                    transcript,
-                    log,
-                );
-                write_progress(shell, &state, &mut progress_written, log);
+                for cleaned in stdout_redactor.push_line(secret, line) {
+                    let _ = writeln!(event_file, "{cleaned}");
+                    handle_event(
+                        &cleaned,
+                        program,
+                        &mut state,
+                        &mut tool_index,
+                        plan,
+                        transcript,
+                        log,
+                    );
+                    write_progress(shell, &state, &mut progress_written, log);
+                }
             }
             crate::harness_runtime::RuntimeOutput::Stderr(err_line) => {
-                let cleaned = redact_native_line(secret, err_line, &mut stderr_carry);
-                if !cleaned.trim().is_empty() {
-                    if stderr_lines.len() < 64 {
-                        stderr_lines.push(cleaned.clone());
-                    }
-                    log.block(&cleaned);
-                    if state.outcome.observe_retry_text(&cleaned) {
-                        write_progress(shell, &state, &mut progress_written, log);
+                for cleaned in stderr_redactor.push_line(secret, err_line) {
+                    if !cleaned.trim().is_empty() {
+                        if stderr_lines.len() < 64 {
+                            stderr_lines.push(cleaned.clone());
+                        }
+                        log.block(&cleaned);
+                        if state.outcome.observe_retry_text(&cleaned) {
+                            write_progress(shell, &state, &mut progress_written, log);
+                        }
                     }
                 }
             }
@@ -1261,7 +1548,29 @@ fn run_via_resident_runtime(
                 ));
             }
         },
-    )?;
+    );
+    if let Some(cleaned) = stdout_redactor.finish(secret) {
+        let _ = writeln!(event_file, "{cleaned}");
+        handle_event(
+            &cleaned,
+            program,
+            &mut state,
+            &mut tool_index,
+            plan,
+            transcript,
+            log,
+        );
+        write_progress(shell, &state, &mut progress_written, log);
+    }
+    if let Some(cleaned) = stderr_redactor.finish(secret)
+        && !cleaned.trim().is_empty()
+    {
+        if stderr_lines.len() < 64 {
+            stderr_lines.push(cleaned.clone());
+        }
+        log.block(&cleaned);
+    }
+    let turn_outcome = turn_outcome_result?;
     let exit_code = turn_outcome.exit_code;
 
     if let Some(pushed) = crate::workspace::pushed_during(&push_watch) {
@@ -1550,7 +1859,11 @@ type Launch = (Vec<String>, Vec<(String, String)>, String);
 /// endpoint cannot see them. The catalog is built from Codex's own
 /// `debug models` output, which keeps the base instructions and the
 /// `apply_patch` tool; only the transport-shaping flags change.
-fn write_codex_catalog(files: &NativeFiles, model: &str) -> Result<Option<PathBuf>, String> {
+fn write_codex_catalog(
+    files: &NativeFiles,
+    model: &str,
+    vision: bool,
+) -> Result<Option<PathBuf>, String> {
     let home = files.root.join("codex");
     std::fs::create_dir_all(&home)
         .map_err(|error| format!("the Codex home cannot be created: {error}"))?;
@@ -1636,6 +1949,10 @@ fn write_codex_catalog(files: &NativeFiles, model: &str) -> Result<Option<PathBu
         ("model_specialty", Value::Null),
         ("include_plugin_usage_instructions", Value::Bool(false)),
         ("include_apps_usage_instructions", Value::Bool(false)),
+        (
+            "input_modalities",
+            crate::harness_runtime::codex_input_modalities(vision),
+        ),
     ] {
         object.insert(key.to_owned(), value);
     }
@@ -1679,13 +1996,18 @@ fn build_launch(
                 Protocol::Responses => "openai-responses",
                 Protocol::AnthropicMessages => "anthropic-messages",
             };
+            let pi_input = if native.vision {
+                json!(["text", "image"])
+            } else {
+                json!(["text"])
+            };
             let models = json!({
                 "providers": {
                     "gewu": {
                         "baseUrl": native.base_url,
                         "api": api,
                         "apiKey": format!("!{} --print-native-key {}", files.key_helper.display(), files.key.display()),
-                        "models": [{"id": model, "name": model}]
+                        "models": [{"id": model, "name": model, "input": pi_input}]
                     }
                 }
             });
@@ -1834,8 +2156,14 @@ fn build_launch(
                 Protocol::Responses => "openai-responses",
                 Protocol::AnthropicMessages => "anthropic-messages",
             };
+            let dsh_input = crate::harness_runtime::dsh_model_input_yaml(native.vision);
+            let attachment_overlay = crate::harness_runtime::dsh_attachment_overlay(
+                &files.ro_dir,
+                None,
+                &native.install_root,
+            )?;
             let mut overlay = format!(
-                "- id: agent-default-model\n  config:\n    provider: gewu\n    model: {}\n- id: llm-pi-ai\n  config:\n    providers:\n      gewu:\n        apiKeyEnv: GEWU_NATIVE_KEY\n        api: {}\n        baseURL: {}\n        timeoutMs: {}\n        streamIdleTimeoutMs: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 2\n          backoff:\n            initialDelayMs: {}\n            maxDelayMs: {}\n        models:\n          - id: {}\n- id: session-title-llm\n  disabled: true\n- id: user-questions\n  disabled: true\n- id: tool-plugin-manager\n  disabled: true\n",
+                "- id: agent-default-model\n  config:\n    provider: gewu\n    model: {}\n- id: llm-pi-ai\n  config:\n    providers:\n      gewu:\n        apiKeyEnv: GEWU_NATIVE_KEY\n        api: {}\n        baseURL: {}\n        timeoutMs: {}\n        streamIdleTimeoutMs: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 2\n          backoff:\n            initialDelayMs: {}\n            maxDelayMs: {}\n        models:\n          - id: {}\n            input: {}\n{}- id: session-title-llm\n  disabled: true\n- id: user-questions\n  disabled: true\n- id: tool-plugin-manager\n  disabled: true\n",
                 yaml(&model),
                 yaml(api),
                 yaml(&native.base_url),
@@ -1843,7 +2171,9 @@ fn build_launch(
                 budget.request_ms,
                 budget.retry_delay_ms,
                 budget.retry_delay_ms.saturating_mul(4),
-                yaml(&model)
+                yaml(&model),
+                dsh_input,
+                attachment_overlay
             );
             if let Some((exe, mcp_args)) = mcp.as_ref() {
                 overlay.push_str(&format!(
@@ -1901,6 +2231,11 @@ fn build_launch(
                 Protocol::Responses => "@ai-sdk/openai",
                 Protocol::AnthropicMessages => "@ai-sdk/anthropic",
             };
+            let oc_input = if native.vision {
+                json!(["text", "image"])
+            } else {
+                json!(["text"])
+            };
             let mut config = json!({
                 "$schema": "https://opencode.ai/config.json",
                 "provider": {
@@ -1914,7 +2249,15 @@ fn build_launch(
                             "maxRetries": 2
                         },
                         "models": {
-                            model.clone(): {"name": model.clone(), "limit": {"context": 32000, "output": 4096}}
+                            model.clone(): {
+                                "name": model.clone(),
+                                "attachment": native.vision,
+                                "modalities": {
+                                    "input": oc_input,
+                                    "output": ["text"]
+                                },
+                                "limit": {"context": 32000, "output": 4096}
+                            }
                         }
                     }
                 },
@@ -2396,6 +2739,7 @@ mod tests {
             protocol: "responses".to_owned(),
             base_url: "http://127.0.0.1:1/v1".to_owned(),
             model: "synthetic-model".to_owned(),
+            vision: true,
             codex_sandbox: "full-access".to_owned(),
         };
         plan.write(&root).expect("write");
@@ -2794,14 +3138,132 @@ mod native_proof_tests {
         let secret = Secret::new("sk-runtime-secret-value".to_owned());
         let escaped = serde_json::to_string(secret.expose()).expect("quoted");
         let escaped = escaped.trim_matches('"');
-        let mut carry = String::new();
-        let first = redact_native_line(&secret, "prefix sk-runtime-", &mut carry);
-        let second = redact_native_line(&secret, "secret-value suffix", &mut carry);
-        assert!(first.is_empty(), "the first split line persisted: {first}");
-        let text = format!("{first}{second}");
-        assert!(!text.contains(secret.expose()), "{text}");
-        let line = redact_native_line(&secret, &format!("value={escaped}"), &mut carry);
-        assert!(!line.contains(escaped), "{line}");
+        let mut redactor = NativeLineRedactor::default();
+        let first = redactor.push_line(&secret, "prefix sk-runtime-");
+        let second = redactor.push_line(&secret, "secret-value suffix");
+        assert!(first.is_empty(), "the first split line persisted: {first:?}");
+        assert_eq!(second, vec!["prefix <redacted> suffix".to_owned()]);
+        let line = redactor.push_line(&secret, &format!("value={escaped}"));
+        assert_eq!(line, vec!["value=<redacted>".to_owned()]);
+    }
+
+    #[test]
+    fn v031_native_redaction_preserves_lossless_multimegabyte_json_lines() {
+        let secret = Secret::new("sk-runtime-secret-value-long-token".to_owned());
+        let mut redactor = NativeLineRedactor::default();
+        let line1 = redactor.push_line(&secret, r#"{"type":"session_start","ok":true}"#);
+        assert_eq!(line1, vec![r#"{"type":"session_start","ok":true}"#.to_owned()]);
+
+        // Option A lossless auditability: a >2.5 MiB base64 image payload on line 2
+        // must survive intact as valid JSON while redacting embedded secrets.
+        let big_b64 = "iVBORw0KGgo=".repeat(240_000); // ~2.88 MiB
+        let raw_line2 = format!(
+            r#"{{"type":"tool_result","secret":"{}","image":"{}"}}"#,
+            secret.expose(),
+            big_b64
+        );
+        let lines2 = redactor.push_line(&secret, &raw_line2);
+        assert_eq!(lines2.len(), 1);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&lines2[0]).expect("line 2 must stay valid JSON");
+        assert_eq!(parsed["secret"], "<redacted>");
+        assert_eq!(parsed["image"].as_str(), Some(big_b64.as_str()));
+        assert!(!lines2[0].contains(secret.expose()));
+
+        // A withheld prefix followed by a >2.8 MiB valid JSON event must NOT merge
+        // into the JSON event or leak the partial prefix: it emits 2 separate lines
+        // where line 2 stays valid JSON.
+        let mut r_div = NativeLineRedactor::default();
+        assert!(r_div.push_line(&secret, "prefix sk-runtime-").is_empty());
+        let out_div = r_div.push_line(&secret, &raw_line2);
+        assert_eq!(out_div.len(), 2, "withheld + huge JSON must emit 2 separate lines");
+        assert_eq!(out_div[0], "prefix <redacted>");
+        let parsed_div: serde_json::Value =
+            serde_json::from_str(&out_div[1]).expect("huge JSON after withheld line must stay valid JSON");
+        assert_eq!(parsed_div["secret"], "<redacted>");
+        assert_eq!(parsed_div["image"].as_str(), Some(big_b64.as_str()));
+    }
+
+    #[test]
+    fn v031_native_redaction_blocks_short_prefix_three_line_blank_line_extra_encoded_and_divergence() {
+        let secret = Secret::new("sk-0123456789abcdef".to_owned()).with_extra_redactions([
+            Secret::new("extra-secret-token".to_owned()),
+            Secret::new("quote\"slash/key:99".to_owned()),
+        ]);
+
+        // 1. Short 3-character leading fragment across 2 lines.
+        let mut r1 = NativeLineRedactor::default();
+        let a = r1.push_line(&secret, "x sk-").join("");
+        let b = r1.push_line(&secret, "0123456789abcdef").join("");
+        let combined1 = format!("{a}{b}");
+        assert!(
+            !combined1.contains(secret.expose()),
+            "short prefix split leaked secret: {combined1}"
+        );
+        assert!(b.contains("<redacted>"), "expected redaction marker: {b}");
+
+        // 2. Three-line split (`x sk-0123`, `456789`, `abcdef`).
+        let mut r2 = NativeLineRedactor::default();
+        assert!(r2.push_line(&secret, "x sk-0123").is_empty());
+        assert!(r2.push_line(&secret, "456789").is_empty());
+        assert_eq!(r2.push_line(&secret, "abcdef"), vec!["x <redacted>".to_owned()]);
+
+        // 3. Three-line split starting with a 3-char prefix (`x sk-`, `012345`, `6789abcdef`).
+        let mut r3 = NativeLineRedactor::default();
+        let q1 = r3.push_line(&secret, "x sk-").join("");
+        assert!(r3.push_line(&secret, "012345").is_empty());
+        let q3 = r3.push_line(&secret, "6789abcdef").join("");
+        let combined3 = format!("{q1}{q3}");
+        assert!(
+            !combined3.contains(secret.expose()),
+            "3-line short-prefix split leaked secret: {combined3}"
+        );
+
+        // 4. Blank line between fragments must not flush raw prefix.
+        let mut r4 = NativeLineRedactor::default();
+        assert!(r4.push_line(&secret, "x sk-0123").is_empty());
+        assert!(r4.push_line(&secret, "").is_empty());
+        assert_eq!(
+            r4.push_line(&secret, "456789abcdef"),
+            vec!["x <redacted>".to_owned()]
+        );
+
+        // 5. Divergent line after withheld prefix emits 2 separate lines with prefix redacted.
+        let mut r_div = NativeLineRedactor::default();
+        assert!(r_div.push_line(&secret, "x sk-0123").is_empty());
+        let div_out = r_div.push_line(&secret, "ZZZ");
+        assert_eq!(div_out, vec!["x <redacted>".to_owned(), "ZZZ".to_owned()]);
+
+        // 6. Extra credential (`Secret::also`) split across 2 lines is redacted.
+        let mut r_extra = NativeLineRedactor::default();
+        assert!(r_extra.push_line(&secret, "x extra-secre").is_empty());
+        let extra_out = r_extra.push_line(&secret, "t-token y");
+        assert_eq!(extra_out, vec!["x <redacted> y".to_owned()]);
+
+        // 7. Base64-encoded primary key (`c2stMDEyMzQ1Njc4OWFiY2RlZg==`) split across 2 lines.
+        let mut r_b64 = NativeLineRedactor::default();
+        assert!(r_b64.push_line(&secret, "b64=c2stMDEy").is_empty());
+        let b64_out = r_b64.push_line(&secret, "MzQ1Njc4OWFiY2RlZg== end");
+        assert_eq!(b64_out, vec!["b64=<redacted> end".to_owned()]);
+
+        // 8. URL-percent-encoded secret (`quote%22slash%2Fkey%3A99`) split across 2 lines.
+        let mut r_pct = NativeLineRedactor::default();
+        assert!(r_pct.push_line(&secret, "u=quote%22slash").is_empty());
+        let pct_out = r_pct.push_line(&secret, "%2Fkey%3A99!");
+        assert_eq!(pct_out, vec!["u=<redacted>!".to_owned()]);
+
+        // 9. JSON-escaped secret (`quote\"slash/key:99`) split across 2 lines.
+        let mut r_json = NativeLineRedactor::default();
+        assert!(r_json.push_line(&secret, r#"j=quote\"slash"#).is_empty());
+        let json_out = r_json.push_line(&secret, "/key:99.");
+        assert_eq!(json_out, vec!["j=<redacted>.".to_owned()]);
+
+        // 10. EOF flush redacts trailing partial prefix instead of dropping or leaking it.
+        let mut r5 = NativeLineRedactor::default();
+        assert!(r5.push_line(&secret, "prefix sk-0123").is_empty());
+        let eof = r5.finish(&secret).expect("eof flush");
+        assert!(!eof.contains("sk-0123"), "eof leaked partial prefix: {eof}");
+        assert_eq!(eof, "prefix <redacted>");
     }
 
     #[test]
@@ -2839,12 +3301,11 @@ mod native_proof_tests {
     #[test]
     fn c4_multibyte_secret_split_does_not_panic_and_is_redacted() {
         let secret = Secret::new("clé-runtime-é".to_owned());
-        let mut carry = String::new();
-        let first = redact_native_line(&secret, "prefix clé-runt", &mut carry);
-        let second = redact_native_line(&secret, "ime-é suffix", &mut carry);
+        let mut redactor = NativeLineRedactor::default();
+        let first = redactor.push_line(&secret, "prefix clé-runt");
+        let second = redactor.push_line(&secret, "ime-é suffix");
         assert!(first.is_empty());
-        let combined = format!("{first}{second}");
-        assert!(!combined.contains(secret.expose()));
+        assert_eq!(second, vec!["prefix <redacted> suffix".to_owned()]);
     }
 
     #[test]
@@ -3258,6 +3719,7 @@ mod attempt_replay_tests {
             protocol: "responses".to_owned(),
             base_url: "http://127.0.0.1:1/v1".to_owned(),
             model: "lab-model".to_owned(),
+            vision: false,
             codex_sandbox: "full-access".to_owned(),
         };
         let files = NativeFiles {
@@ -3334,7 +3796,7 @@ mod attempt_replay_tests {
             role_mcp_servers: Vec::new(),
             permissions: crate::engine::settings::RolePermissions::default(),
         };
-        let path = write_codex_catalog(&files, "gpt-5.6-sol")
+        let path = write_codex_catalog(&files, "gpt-5.6-sol", false)
             .expect("catalog")
             .expect("one model");
         let catalog: Value =
@@ -3344,9 +3806,19 @@ mod attempt_replay_tests {
         assert_eq!(model["use_responses_lite"], false);
         assert_eq!(model["tool_mode"], Value::Null);
         assert_eq!(model["apply_patch_tool_type"], "freeform");
+        assert_eq!(model["input_modalities"], json!(["text"]));
         assert_eq!(
             model["model_messages"]["instructions_template"],
             "You are Codex."
+        );
+        let path_vis = write_codex_catalog(&files, "gpt-5.6-sol", true)
+            .expect("catalog vision")
+            .expect("one model");
+        let catalog_vis: Value =
+            serde_json::from_slice(&std::fs::read(path_vis).expect("catalog file")).expect("json");
+        assert_eq!(
+            catalog_vis["models"][0]["input_modalities"],
+            json!(["text", "image"])
         );
         let _ = std::fs::remove_dir_all(root);
     }

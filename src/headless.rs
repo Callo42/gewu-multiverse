@@ -201,6 +201,13 @@ fn apply_configure(
         None => None,
     };
 
+    if cli.vision == Some(true) && requested_program == Some(Program::Builtin) {
+        return Err(
+            "image input requires a native harness (dsh, pi, codex, or opencode); the built-in engine is text-only"
+                .to_owned(),
+        );
+    }
+
     if cli.accept_terms {
         let view = engine.board();
         for (idx, line) in view.terms.iter().enumerate() {
@@ -239,6 +246,18 @@ fn apply_configure(
         summary.push(format!(
             "configured default connection ({}, model `{model}`)",
             protocol.id()
+        ));
+    }
+
+    let vision_for_agents =
+        defer_conn_to_agents || (cli.add_role.is_some() && !has_conn_inputs);
+    if let Some(vision) = cli.vision
+        && !vision_for_agents
+    {
+        engine.send(Command::SetEndpointVision { vision })?;
+        summary.push(format!(
+            "{} image input on default connection",
+            if vision { "enabled" } else { "disabled" }
         ));
     }
 
@@ -329,7 +348,8 @@ fn apply_configure(
         || cli.instruction_file.is_some()
         || has_per_role_only_flags
         || role_scoped_wake_or_ctx
-        || (has_conn_inputs && defer_conn_to_agents);
+        || (has_conn_inputs && defer_conn_to_agents)
+        || (cli.vision.is_some() && vision_for_agents);
 
     let target_agents: Vec<String> = if need_agent_targets {
         let existing: Vec<String> = engine
@@ -457,6 +477,19 @@ fn apply_configure(
                     "configured model for `{name}` ({protocol}, model `{model}`)"
                 ));
             }
+        }
+
+        if let Some(vision) = cli.vision
+            && vision_for_agents
+        {
+            engine.send(Command::SetAgentVision {
+                name: name.clone(),
+                vision,
+            })?;
+            summary.push(format!(
+                "{} image input for `{name}`",
+                if vision { "enabled" } else { "disabled" }
+            ));
         }
 
         if let Some(inst_file) = &cli.instruction_file {
@@ -770,12 +803,12 @@ fn apply_configure(
         };
         if let Some((name, true)) = selected_agent {
             engine.send(Command::TestAgentModel { name: name.clone() })?;
-            wait_for_model_test(engine, Some(&name))?;
-            summary.push(format!("model connection test passed for `{name}`"));
+            let answer = wait_for_model_test(engine, Some(&name))?;
+            summary.push(format!("model connection test passed for `{name}` ({answer})"));
         } else {
             engine.send(Command::TestEndpoint)?;
-            wait_for_model_test(engine, None)?;
-            summary.push("default model connection test passed".to_owned());
+            let answer = wait_for_model_test(engine, None)?;
+            summary.push(format!("default model connection test passed ({answer})"));
         }
     }
 
@@ -850,7 +883,7 @@ fn repair_command_for_agent_block(name: &str, program: &str, err: &str) -> Strin
     }
 }
 
-fn wait_for_model_test(engine: &mut engine::Engine, agent: Option<&str>) -> Result<(), String> {
+fn wait_for_model_test(engine: &mut engine::Engine, agent: Option<&str>) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         engine.tick();
@@ -865,7 +898,7 @@ fn wait_for_model_test(engine: &mut engine::Engine, agent: Option<&str>) -> Resu
             None => board.endpoint.test,
         };
         match state {
-            EndpointTest::Passed { .. } => return Ok(()),
+            EndpointTest::Passed { answer } => return Ok(answer),
             EndpointTest::Failed { reason } => {
                 return Err(format!("model connection test failed: {reason}"));
             }
@@ -2753,6 +2786,8 @@ pub struct EndpointStatusSummary {
     pub protocol: String,
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub vision: bool,
     pub key_present: bool,
 }
 
@@ -2768,6 +2803,8 @@ pub struct AgentStatusSummary {
     pub protocol: String,
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub vision: bool,
     pub key_present: bool,
     pub instruction_chars: usize,
     pub provisioning: String,
@@ -2824,6 +2861,7 @@ fn build_snapshot_from_view(
             protocol: a.protocol.clone(),
             base_url: a.base_url.clone(),
             model: a.model.clone(),
+            vision: a.vision,
             key_present: a.key_present,
             instruction_chars: a.instruction_chars,
             provisioning: match &a.provisioning {
@@ -2891,6 +2929,7 @@ fn build_snapshot_from_view(
             protocol: view.endpoint.protocol.clone(),
             base_url: view.endpoint.base_url.clone(),
             model: view.endpoint.model.clone(),
+            vision: view.endpoint.vision,
             key_present: view.endpoint.key_present,
         },
         agents,
@@ -3063,14 +3102,24 @@ pub fn run_status(cli: StatusCli) -> Result<String, String> {
         } else {
             harness::installed(&data_root, program).is_some()
         };
-        let (protocol, base_url, model) = match saved.provider() {
-            Some(p) if program.is_native() => {
-                (p.protocol().id().to_owned(), p.base_url.clone(), p.model.clone())
-            }
+        let (protocol, base_url, model, vision) = match saved.provider() {
+            Some(p) if program.is_native() => (
+                p.protocol().id().to_owned(),
+                p.base_url.clone(),
+                p.model.clone(),
+                p.vision,
+            ),
+            _ if program.is_native() => (
+                settings.endpoint.protocol().id().to_owned(),
+                settings.endpoint.base_url(),
+                settings.endpoint.model.clone(),
+                settings.endpoint.vision,
+            ),
             _ => (
                 settings.endpoint.protocol().id().to_owned(),
                 settings.endpoint.base_url(),
                 settings.endpoint.model.clone(),
+                false,
             ),
         };
         let key_present = credentials::model_key(&credentials_path, &saved.name).is_ok();
@@ -3137,6 +3186,7 @@ pub fn run_status(cli: StatusCli) -> Result<String, String> {
             protocol,
             base_url,
             model,
+            vision,
             key_present,
             instruction_chars,
             provisioning: if forgejo_reachable {
@@ -3205,6 +3255,7 @@ pub fn run_status(cli: StatusCli) -> Result<String, String> {
             protocol: settings.endpoint.protocol().id().to_owned(),
             base_url: settings.endpoint.base_url(),
             model: settings.endpoint.model.clone(),
+            vision: settings.endpoint.vision,
             key_present: default_key_present,
         },
         agents,
@@ -3568,6 +3619,7 @@ mod tests {
             protocol: "chat-completions".to_owned(),
             base_url: "http://127.0.0.1:9/v1".to_owned(),
             model: "local".to_owned(),
+            vision: false,
             key_present: true,
             model_test: EndpointTest::NotRun,
             program_error: None,

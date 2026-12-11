@@ -211,6 +211,8 @@ pub struct ConfigureCli {
     pub protocol: Option<String>,
     /// Model identifier.
     pub model: Option<String>,
+    /// Opt-in multimodal image input (`Some(true)` via `--vision`, `Some(false)` via `--no-vision`).
+    pub vision: Option<bool>,
     /// Read the model API key from a file (never from argv).
     pub api_key_file: Option<PathBuf>,
     /// Read the model API key from standard input.
@@ -278,6 +280,7 @@ impl ConfigureCli {
             || self.base_url.is_some()
             || self.protocol.is_some()
             || self.model.is_some()
+            || self.vision.is_some()
             || self.api_key_file.is_some()
             || self.api_key_stdin
             || self.agents.is_some()
@@ -314,6 +317,7 @@ impl ConfigureCli {
             || self.base_url.is_some()
             || self.protocol.is_some()
             || self.model.is_some()
+            || self.vision.is_some()
             || self.api_key_file.is_some()
             || self.api_key_stdin
             || self.agents.is_some()
@@ -379,7 +383,7 @@ Options:
                     [--allow-idle] [--stop-on-no-work] [--control-socket <file>]
     --configure   Apply non-interactive setup changes and stop:
                     --accept-terms
-                    --base-url <url> --model <id> [--protocol <chat-completions|responses|anthropic-messages>]
+                    --base-url <url> --model <id> [--protocol <chat-completions|responses|anthropic-messages>] [--vision | --no-vision]
                     --api-key-file <file> | --api-key-stdin
                     --agents <count> | --add-agent | --add-role <name> | --remove-agent <name>
                     [--agent <name>] [--program <builtin|pi|codex|dsh|opencode>]
@@ -498,6 +502,18 @@ where
             "--start-all" => cfg.start_all = true,
             "--stop-all" => cfg.stop_all = true,
             "--test-model" => cfg.test_model = true,
+            "--vision" => {
+                if cfg.vision == Some(false) {
+                    return Err("--vision and --no-vision cannot be combined".to_owned());
+                }
+                cfg.vision = Some(true);
+            }
+            "--no-vision" => {
+                if cfg.vision == Some(true) {
+                    return Err("--vision and --no-vision cannot be combined".to_owned());
+                }
+                cfg.vision = Some(false);
+            }
             // `git` starts this program for a credential, passing the prompt as one
             // argument. This mode never prints help or an error: both would be noise
             // on git's side of the pipe.
