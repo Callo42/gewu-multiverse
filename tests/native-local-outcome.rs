@@ -86,6 +86,7 @@ fn a_native_local_only_change_is_warned_and_names_the_file() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         model: "fixture-model".to_owned(),
+        vision: false,
         codex_sandbox: String::new(),
     }
     .write(&run_dir)
@@ -365,6 +366,7 @@ fn a_native_read_only_check_is_no_work_with_its_own_sentence() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         model: "fixture-model".to_owned(),
+        vision: false,
         codex_sandbox: String::new(),
     }
     .write(&run_dir)
@@ -541,6 +543,7 @@ fn a_native_opened_request_is_named_in_the_work_line() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         model: "fixture-model".to_owned(),
+        vision: false,
         codex_sandbox: String::new(),
     }
     .write(&run_dir)
@@ -660,6 +663,7 @@ fn a_native_push_then_an_existing_request_is_a_success_that_names_the_request() 
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         model: "fixture-model".to_owned(),
+        vision: false,
         codex_sandbox: String::new(),
     }
     .write(&run_dir)
@@ -765,6 +769,7 @@ fn run_pi_script(
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         model: "fixture-model".to_owned(),
+        vision: false,
         codex_sandbox: String::new(),
     }
     .write(&run_dir)
@@ -972,6 +977,7 @@ fn a_native_existing_request_does_not_replace_this_runs_local_work() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         model: "fixture-model".to_owned(),
+        vision: false,
         codex_sandbox: String::new(),
     }
     .write(&run_dir)
@@ -1078,6 +1084,7 @@ fn a_native_fetch_is_no_work_not_a_local_git_change() {
         protocol: "chat-completions".to_owned(),
         base_url: "http://127.0.0.1:1/v1".to_owned(),
         model: "fixture-model".to_owned(),
+        vision: false,
         codex_sandbox: String::new(),
     }
     .write(&run_dir)

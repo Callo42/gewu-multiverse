@@ -274,6 +274,9 @@ pub struct NativePlan {
     pub base_url: String,
     /// Model id.
     pub model: String,
+    /// Opt-in multimodal image input support for this native run.
+    #[serde(default)]
+    pub vision: bool,
     /// `native` for the program's own sandbox, `full-access` for the explicit
     /// Codex compatibility choice inside the product Landlock.
     #[serde(default)]

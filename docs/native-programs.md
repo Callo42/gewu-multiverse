@@ -206,3 +206,17 @@ frames while an ephemeral turn is active:
   and `POST /api/session/{id}/interrupt?resume=false`.
 - **Built-in (legacy):** frozen loop; `steer` transparently falls back to durable queue and
   `redirect` cleanly stops and relaunches while preserving workspace edits.
+
+## Opt-in multimodal image input (`v0.3.1`)
+
+Image input defaults to `vision = false` on `[endpoint]` and per-role `[agents.provider]` (omitted when false for `v0.1.x`–`v0.3.0` compatibility). New native roles inherit `[endpoint].vision`. Toggling `vision` changes the per-role runtime fingerprint so warm resident runtimes recycle cleanly.
+
+| Harness | `vision = false` (explicit text-only lock) | `vision = true` (MCP `image` + local image read) |
+| --- | --- | --- |
+| `dsh 0.2.2-rc.5` | `llm-pi-ai` model `input: ['text']` | `input: ['text', 'image']` + read-only Landlock-bounded `gewu-attachment-local.mjs` plugin (bounds `fsync` inside `DSH_HOME` without weakening Landlock; `maxImageBytes: 10 MiB`, `maxImagesPerMessage: 8`, `maxMessageImageBytes: 24 MiB`) |
+| `pi 1.8.0` | `models.json` `input: ["text"]` | `input: ["text", "image"]` |
+| `codex 0.174.0` | `model-catalog.json` `input_modalities: ["text"]` | `input_modalities: ["text", "image"]` (`model_proxy` preserves `input_image` in `function_call_output`) |
+| `opencode 2.4.5` | `opencode.json` `attachment: false`, `modalities.input: ["text"]` | `attachment: true`, `modalities.input: ["text", "image"]` |
+| `built-in` (legacy) | Text-only | Refused (`vision = true` requires a native harness) |
+
+When `vision = true`, both TUI `t test` and CLI `--configure --test-model` attach a minimal valid `32×32` PNG (`99` bytes) using the configured wire protocol (`chat-completions`, `responses`, or `anthropic-messages`) so text-only endpoints fail immediately. `transcript.jsonl` stays text-only, while `native-events.jsonl` preserves complete redacted raw harness event lines verbatim.

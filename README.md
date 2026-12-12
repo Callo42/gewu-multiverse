@@ -89,6 +89,7 @@ runtime_idle_secs = 300
 base_url = "https://api.example.com/v1"
 protocol = "chat-completions"
 model = "your-model-id"
+# vision = true               # opt-in image input for multimodal models (default false)
 max_turns = 24
 
 [[agents]]
@@ -169,7 +170,7 @@ cargo install --git https://github.com/Callo42/gewu-multiverse
 gewu-multiverse
 ```
 
-1. **First run:** Review and accept the host confinement warnings (`y`), configure your default model endpoint (`t` to test), choose initial agents, and press `⏎` → `e` on each card to write its `instruction.md`. Press `s` to start or stop an agent, `g` to send a one-shot steer (`Tab` cycles `steer` / `queue` / `redirect`), `p` to switch or install harnesses, `f` to view Forgejo credentials/URL, and `?` for all keys.
+1. **First run:** Review and accept the host confinement warnings (`y`), configure your default model endpoint (toggle `image input` with `←→` under `model` if using a multimodal model; `t` tests text + a live `32×32` PNG when enabled), choose initial agents, and press `⏎` → `e` on each card to write its `instruction.md`. Press `s` to start or stop an agent, `g` to send a one-shot steer (`Tab` cycles `steer` / `queue` / `redirect`), `p` to switch or install harnesses, `f` to view Forgejo credentials/URL, and `?` for all keys.
 2. **Auto-attach to a running daemon:** If `gewu-multiverse --headless` is already running against the same directories, running `gewu-multiverse` automatically attaches to it as a live console. Pressing `q` detaches cleanly without interrupting Forgejo or running agents; pressing `Q` stops the daemon cleanly.
 3. **Scripted preview without Forgejo:** `gewu-multiverse --demo`
 
@@ -197,6 +198,9 @@ gewu-multiverse --configure \
   --context-view open_pulls \
   --env REVIEW_STRICT=1 \
   --secret-env-file WEBHOOK_TOKEN=/run/secrets/external.token
+
+# Optional: enable opt-in image input (and verify with a live 32x32 PNG probe):
+gewu-multiverse --configure --agent coder --vision --test-model
 
 # 2a. Start standard foreground daemon (systemd compatible):
 gewu-multiverse --configure --start-all
@@ -232,11 +236,19 @@ All custom paths can be relocated via `--config-dir <dir>`, `--state-dir <dir>`,
 - **`redirect`:** Places the directive at the front of the queue, cleanly interrupts the active turn without recycling the warm runtime, preserves all existing files in `workspace/`, and immediately launches a fresh run with the new directive.
 - **Strict stopped-role guard:** Stopped roles (`desired = "stopped"`) refuse steers by default and prompt to start first or pass explicit `--wake` (or confirm `y` in TUI). Every applied steer is redacted and recorded as `operator_steer` in `transcript.jsonl` and `run.log`.
 
-## Compatibility & upgrading to `v0.3.0`
+## Opt-in multimodal image input (`v0.3.1`)
 
-Upgrading an existing `v0.1.x` installation (including downstream `matrixorg` headless deployments) is **non-breaking**:
+Model image input is explicitly opt-in (`vision = false` by default) at either `[endpoint]` (inherited by new native roles) or per-role `[agents.provider]`:
 
-- Existing `multiverse.toml` files without `default_harness`, `wake_mode`, or `default_context` automatically preserve `built-in` (or their saved harness), `wake_mode = "periodic"`, `context = "none"`, and least-privilege Forgejo tools.
+- **Configure anywhere:** Set `vision = true` in `multiverse.toml`, run `gewu-multiverse --configure [--agent <role>] --vision` (or `--no-vision`), or toggle `image input: on / off` with `←→` directly under `model` on the TUI Model screen (`m` from the board or an agent screen). Status is reported in `--status --json`, the agent screen header (`· vision`), and the Program screen (`active run` / `next run`).
+- **Uniform 4-harness behavior:** When `vision = true`, all four pinned native harnesses (`dsh 0.2.2-rc.5`, `pi 1.8.0`, `codex 0.174.0`, `opencode 2.4.5`) enable `["text", "image"]` input—unlocking both external MCP `image` content blocks and local workspace image reading inside Landlock confinement (with bounded DSH `attachment-local` defaults: `10 MiB` per image, `8` per message, `24 MiB` total). When `vision = false`, all four explicitly lock to `["text"]` so text-only models never receive image payloads. The frozen `built-in` engine stays text-only and refuses `vision = true`.
+- **Live vision probe & lossless audit log:** When `vision = true`, pressing `t` in the TUI or passing `--test-model` sends a minimal valid `32×32` PNG across the active protocol (`chat-completions`, `responses`, or `anthropic-messages`) so text-only endpoints fail immediately with clear guidance. `transcript.jsonl` remains compact text-only, while `native-events.jsonl` preserves complete redacted raw harness events without stripping payloads.
+
+## Compatibility & upgrading to `v0.3.1`
+
+Upgrading an existing `v0.1.x`–`v0.3.0` installation (including existing headless deployments) is **non-breaking**:
+
+- Existing `multiverse.toml` files without `default_harness`, `wake_mode`, `default_context`, or `vision` automatically preserve `built-in` (or their saved harness), `wake_mode = "periodic"`, `context = "none"`, `vision = false`, and least-privilege Forgejo tools.
 - `--headless --allow-idle`, `--control`, `--configure`, `--status --json`, and `headless-status.json` remain 100% backward-compatible.
 - `desired = "stopped"` remains guaranteed to trigger **0 wakes and 0 model calls** in every wake mode.
 - The new defaults (`dsh`, `wake_mode = "hybrid"`, `default_context = "self"`) apply **only to fresh installations** or when you explicitly enable them.

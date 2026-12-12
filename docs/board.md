@@ -541,7 +541,7 @@ keys.
 
 ## Model and keys
 
-`m` opens `Your model` from the board; `⏎` saves and returns, `t` tests.
+`m` opens `Your model` from the board (or the selected agent's connection from `Agent`); `⏎` saves and returns, `t` tests. Directly beneath `model`, an `image input: off / on   ←→ toggle` sub-row lets operators opt into multimodal vision with `←`/`→` or `Space` when `model` is focused (`built-in` stays text-only). When `image input` is `on`, `t` includes a `32×32` PNG in the probe request, and `Screen::Agent` (`· vision`) and `Screen::Program` (`active run` / `next run`) surface the active flag.
 
 `?` opens `Keys`, grouped, one line each:
 
@@ -586,6 +586,7 @@ dropping the consequence. Drawing writes only the reserved rows. A second `q` se
 | | `n` | leave |
 | | `↑` `↓` | scroll |
 | Your model | `↑` `↓` `tab` | move between address, model, key |
+| | `←` `→` `space` | on address (native agent): protocol; on model: toggle `image input` on/off |
 | | `e` | edit the selected field |
 | | `⏎` (editing) | keep and move to the next field; on the key, finish editing |
 | | `⏎` (not editing) | `SetEndpoint`, then next/save |

@@ -95,6 +95,9 @@ pub struct NativeRequest {
     pub base_url: String,
     /// Model id.
     pub model: String,
+    /// Opt-in multimodal image input support.
+    #[serde(default)]
+    pub vision: bool,
     /// Explicit Codex sandbox choice (`native` or `full-access`).
     #[serde(default)]
     pub codex_sandbox: String,
@@ -280,6 +283,7 @@ impl SessionSpawner for RealSpawner {
                 protocol: native.protocol.clone(),
                 base_url: native.base_url.clone(),
                 model: native.model.clone(),
+                vision: native.vision,
                 codex_sandbox: native.codex_sandbox.clone(),
             };
             plan.write(&request.run_dir).map_err(|error| {

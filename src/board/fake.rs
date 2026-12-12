@@ -41,6 +41,7 @@ pub struct FakeEngine {
     agents: Vec<FakeAgent>,
     endpoint_url: String,
     endpoint_model: String,
+    endpoint_vision: bool,
     endpoint_key_present: bool,
     test: EndpointTest,
     test_pending: bool,
@@ -108,6 +109,7 @@ impl FakeEngine {
             agents: Vec::new(),
             endpoint_url: String::new(),
             endpoint_model: String::new(),
+            endpoint_vision: false,
             endpoint_key_present: false,
             test: EndpointTest::NotRun,
             test_pending: false,
@@ -527,6 +529,7 @@ impl EngineApi for FakeEngine {
                 protocol: "chat-completions".to_owned(),
                 base_url: self.endpoint_url.clone(),
                 model: self.endpoint_model.clone(),
+                vision: false,
                 key_present: self.endpoint_key_present,
                 model_test: EndpointTest::NotRun,
                 program_error: None,
@@ -578,6 +581,7 @@ impl EngineApi for FakeEngine {
                 base_url: self.endpoint_url.clone(),
                 protocol: "chat-completions".to_owned(),
                 model: self.endpoint_model.clone(),
+                vision: self.endpoint_vision,
                 key_present: self.endpoint_key_present,
                 test: self.test.clone(),
             },
@@ -623,11 +627,27 @@ impl EngineApi for FakeEngine {
                 self.test = EndpointTest::NotRun;
                 self.test_pending = false;
             }
+            Command::SetEndpointVision { vision } => {
+                self.endpoint_vision = vision;
+                self.test = EndpointTest::NotRun;
+                self.test_pending = false;
+                self.notice = Some(if vision {
+                    "image input enabled on the default connection".to_owned()
+                } else {
+                    "image input disabled on the default connection".to_owned()
+                });
+            }
             Command::SetAgentProgram { name, program, .. } => {
                 self.notice = Some(format!("{name} now runs with {program}"));
             }
             Command::SetAgentModel { name, .. } => {
                 self.notice = Some(format!("{name}'s connection is saved"));
+            }
+            Command::SetAgentVision { name, vision } => {
+                self.notice = Some(format!(
+                    "{name} image input {}",
+                    if vision { "enabled" } else { "disabled" }
+                ));
             }
             Command::SetAgentCodexSandbox { name, mode } => {
                 self.notice = Some(format!("{name}'s Codex sandbox is {mode}"));

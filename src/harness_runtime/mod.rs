@@ -74,6 +74,8 @@ pub struct RoleRuntimeSpec {
     pub base_url: String,
     pub model: String,
     #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
     pub codex_sandbox: String,
     pub timeout_secs: u64,
     pub idle_secs: u64,
@@ -187,6 +189,7 @@ pub fn compute_fingerprint(
     protocol: Protocol,
     base_url: &str,
     model: &str,
+    vision: bool,
     codex_sandbox: &str,
     permissions: &RolePermissions,
     role_env: &BTreeMap<String, String>,
@@ -209,6 +212,7 @@ pub fn compute_fingerprint(
     feed(&mut hasher, "protocol", protocol.id());
     feed(&mut hasher, "base_url", base_url);
     feed(&mut hasher, "model", model);
+    feed(&mut hasher, "vision", if vision { "1" } else { "0" });
     feed(&mut hasher, "codex_sandbox", codex_sandbox);
     if let Ok(p) = serde_json::to_string(permissions) {
         feed(&mut hasher, "permissions", &p);
@@ -1632,7 +1636,8 @@ impl RoleRuntimeHost {
             )?;
             model_url = Some(proxy.url());
             model_proxy = Some(proxy);
-            model_catalog = write_codex_catalog(&ro_dir, &home, &spec.program, &spec.model)?;
+            model_catalog =
+                write_codex_catalog(&ro_dir, &home, &spec.program, &spec.model, spec.vision)?;
         }
 
         let mut host = Self {
@@ -2133,6 +2138,299 @@ struct DshSdkDriver {
     next_id: u64,
 }
 
+/// Shared DSH bounded attachment limits used by both resident and one-shot launches.
+pub(crate) const DSH_MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const DSH_MAX_IMAGES_PER_MESSAGE: u64 = 8;
+pub(crate) const DSH_MAX_MESSAGE_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
+
+/// Shared YAML `models[].input` modality array for DSH `llm-pi-ai`.
+pub(crate) fn dsh_model_input_yaml(vision: bool) -> &'static str {
+    if vision { "['text', 'image']" } else { "['text']" }
+}
+
+/// Shared JSON `input_modalities` array for Codex `model-catalog.json`.
+pub(crate) fn codex_input_modalities(vision: bool) -> Value {
+    if vision {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    }
+}
+
+/// Render the DSH `attachment-local` overlay YAML fragment, installing the
+/// read-only Landlock-bounded `gewu-attachment-local.mjs` plugin into `ro_dir`
+/// whenever the pinned upstream `@deepseek-ai/dsh-attachment-local` module is
+/// present under `install_root`. Shared by resident and one-shot DSH launches.
+pub(crate) fn dsh_attachment_overlay(
+    ro_dir: &Path,
+    rt_root: Option<&Path>,
+    install_root: &Path,
+) -> Result<String, String> {
+    let attachment_local_entry =
+        install_root.join("node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js");
+    if attachment_local_entry.is_file() {
+        let plugin_path = ro_dir.join("gewu-attachment-local.mjs");
+        let plugin_src = render_dsh_confined_attachment_plugin(&attachment_local_entry);
+        match rt_root {
+            Some(root) => {
+                crate::mode::write_private_nofollow_under(root, &plugin_path, plugin_src.as_bytes())
+            }
+            None => crate::mode::write_private_nofollow(&plugin_path, plugin_src.as_bytes()),
+        }
+        .map_err(|e| format!("DSH confined attachment plugin cannot be written: {e}"))?;
+        Ok(format!(
+            "- id: attachment-local\n  disabled: true\n- insert:\n    - id: gewu-attachment-local\n      name: {}\n      config:\n        maxImageBytes: {}\n        maxImagesPerMessage: {}\n        maxMessageImageBytes: {}\n",
+            yaml_esc(&plugin_path.display().to_string()),
+            DSH_MAX_IMAGE_BYTES,
+            DSH_MAX_IMAGES_PER_MESSAGE,
+            DSH_MAX_MESSAGE_IMAGE_BYTES,
+        ))
+    } else {
+        Ok(format!(
+            "- id: attachment-local\n  config:\n    maxImageBytes: {}\n    maxImagesPerMessage: {}\n    maxMessageImageBytes: {}\n",
+            DSH_MAX_IMAGE_BYTES,
+            DSH_MAX_IMAGES_PER_MESSAGE,
+            DSH_MAX_MESSAGE_IMAGE_BYTES,
+        ))
+    }
+}
+
+/// Build a read-only Cordis plugin that extends DSH's `LocalAttachmentStore`
+/// while bounding directory `fsync` strictly inside `DSH_HOME`.
+///
+/// Upstream `@deepseek-ai/dsh-attachment-local` walks ancestors all the way up
+/// to `/` calling `open(dir, O_RDONLY)` + `fsync()`, which fails with `EACCES`
+/// under strict Landlock confinement because neither `<rt_root>`, `/tmp`, nor
+/// `/` is ever granted `ReadDir` access. Extending `LocalAttachmentStore`
+/// preserves all upstream image decoding, normalization (`2048×2048` / `4 MiB`),
+/// compression concurrency limits, UTF-8 byte leaf truncation, pixel/byte caps,
+/// and read/cache semantics without weakening Landlock.
+pub fn render_dsh_confined_attachment_plugin(entry_path: &Path) -> String {
+    let entry_json =
+        serde_json::to_string(&entry_path.display().to_string()).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        r#"import {{ createHash, randomUUID }} from "node:crypto";
+import {{ constants, createReadStream }} from "node:fs";
+import {{ chmod, link, mkdir, open, unlink }} from "node:fs/promises";
+import {{ dirname, join, resolve }} from "node:path";
+import {{ pathToFileURL }} from "node:url";
+
+const upstream = await import(pathToFileURL({entry_json}).href);
+const LocalAttachmentStore = upstream.default;
+const {{ prepareImageFile }} = upstream;
+
+const ID_RE = /^sha256:([a-f0-9]{{64}})$/;
+const WIN_DEV = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
+
+function makeAttachmentError(message, code, cause) {{
+  const err = new Error(message, cause !== undefined ? {{ cause }} : undefined);
+  err.name = "AttachmentError";
+  err.code = code;
+  return err;
+}}
+
+async function syncDir(dir) {{
+  const h = await open(dir, constants.O_RDONLY);
+  try {{
+    await h.sync();
+  }} finally {{
+    await h.close();
+  }}
+}}
+
+async function ensureWithinBoundary(targetPath, boundaryPath) {{
+  const target = resolve(targetPath);
+  const stop = resolve(boundaryPath);
+  await mkdir(target, {{ recursive: true, mode: 0o700 }});
+  await chmod(target, 0o700);
+  let level = target;
+  while (level !== stop) {{
+    const parent = dirname(level);
+    if (parent === level) break;
+    await syncDir(parent);
+    level = parent;
+  }}
+}}
+
+async function digestFile(filePath) {{
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest("hex");
+}}
+
+async function publishWithinRoot(root, target, chunks, expectedSha, signal) {{
+  const dshHome = dirname(dirname(resolve(root)));
+  const staging = join(root, "tmp");
+  await ensureWithinBoundary(staging, dshHome);
+  const tmp = join(staging, randomUUID());
+  let handle;
+  let sha256;
+  let bytes = 0;
+  try {{
+    handle = await open(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    const hash = createHash("sha256");
+    for await (const chunk of chunks) {{
+      signal?.throwIfAborted();
+      await handle.writeFile(chunk);
+      hash.update(chunk);
+      bytes += chunk.byteLength;
+    }}
+    signal?.throwIfAborted();
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    sha256 = hash.digest("hex");
+    if (expectedSha && sha256 !== expectedSha) {{
+      throw makeAttachmentError("Attachment bytes do not match their publication digest.", "ATTACHMENT_CORRUPT");
+    }}
+    const finalTarget = typeof target === "function" ? target(sha256) : target;
+    const parent = dirname(finalTarget);
+    await ensureWithinBoundary(parent, dshHome);
+    try {{
+      await link(tmp, finalTarget);
+    }} catch (err) {{
+      if (err?.code !== "EEXIST") throw err;
+      if ((await digestFile(finalTarget)) !== sha256) {{
+        throw makeAttachmentError("Stored attachment failed integrity verification.", "ATTACHMENT_CORRUPT");
+      }}
+    }}
+    await unlink(tmp).catch(() => {{}});
+    await chmod(finalTarget, 0o400);
+    const stop = resolve(root);
+    for (let level = parent; level !== stop; level = dirname(level)) {{
+      await syncDir(level);
+      if (dirname(level) === level) break;
+    }}
+    return {{ sha256, bytes, target: finalTarget }};
+  }} catch (err) {{
+    if (handle !== undefined) await handle.close().catch(() => {{}});
+    await unlink(tmp).catch(() => {{}});
+    if (err?.name === "AttachmentError" || signal?.aborted === true) throw err;
+    throw makeAttachmentError("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", err);
+  }}
+}}
+
+async function linkAliasWithinRoot(root, source, aliasPath, expectedSha) {{
+  const dshHome = dirname(dirname(resolve(root)));
+  const parent = dirname(aliasPath);
+  try {{
+    await ensureWithinBoundary(parent, dshHome);
+    try {{
+      await link(source, aliasPath);
+    }} catch (err) {{
+      if (err?.code !== "EEXIST") throw err;
+      if ((await digestFile(aliasPath)) !== expectedSha) {{
+        throw makeAttachmentError("Stored attachment failed integrity verification.", "ATTACHMENT_CORRUPT");
+      }}
+    }}
+    await chmod(aliasPath, 0o400);
+    const stop = resolve(root);
+    for (let level = parent; level !== stop; level = dirname(level)) {{
+      await syncDir(level);
+      if (dirname(level) === level) break;
+    }}
+  }} catch (err) {{
+    if (err?.name === "AttachmentError") throw err;
+    throw makeAttachmentError("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", err);
+  }}
+}}
+
+function utf8Prefix(value, maxBytes) {{
+  let bytes = 0;
+  let prefix = "";
+  for (const ch of Buffer.from(value).toString("utf8")) {{
+    const chBytes = Buffer.byteLength(ch);
+    if (bytes + chBytes > maxBytes) break;
+    prefix += ch;
+    bytes += chBytes;
+  }}
+  return prefix;
+}}
+
+function safeLeaf(value) {{
+  if (value === undefined) return "file";
+  const leaf = value.slice(Math.max(value.lastIndexOf("/"), value.lastIndexOf("\\")) + 1);
+  let clean = leaf
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[<>:"|?*]/g, "_")
+    .trim()
+    .replace(/[. ]+$/u, "");
+  const dot = clean.indexOf(".");
+  const stem = (dot < 0 ? clean : clean.slice(0, dot)).replace(/[. ]+$/u, "");
+  if (WIN_DEV.test(stem)) clean = `_${{clean}}`;
+  clean = utf8Prefix(clean, 255).replace(/[. ]+$/u, "");
+  return clean === "" || clean === "." || clean === ".." ? "file" : clean;
+}}
+
+export default class GewuConfinedAttachmentStore extends LocalAttachmentStore {{
+  runWithCompression(task) {{
+    if (this.compression && typeof this.compression.run === "function") {{
+      return this.compression.run(task);
+    }}
+    return task();
+  }}
+
+  async saveImage(input) {{
+    const prepared = await this.runWithCompression(() =>
+      prepareImageFile(input, this.imageLimits, this.normalizationPolicy),
+    );
+    const sha = ID_RE.exec(String(prepared.ref.attachmentId))?.[1];
+    if (!sha) throw makeAttachmentError("Attachment reference is invalid.", "INVALID_ATTACHMENT_REF");
+    const target = join(this.root, "objects", sha.slice(0, 2), sha);
+    await publishWithinRoot(this.root, target, [prepared.data], sha);
+    return prepared.ref;
+  }}
+
+  async saveImages(inputs) {{
+    this.validateImageBatch(inputs);
+    const prepared = await Promise.all(
+      inputs.map((input) =>
+        this.runWithCompression(() =>
+          prepareImageFile(input, this.imageLimits, this.normalizationPolicy),
+        ),
+      ),
+    );
+    const refs = [];
+    for (const item of prepared) {{
+      const sha = ID_RE.exec(String(item.ref.attachmentId))?.[1];
+      if (!sha) throw makeAttachmentError("Attachment reference is invalid.", "INVALID_ATTACHMENT_REF");
+      const target = join(this.root, "objects", sha.slice(0, 2), sha);
+      await publishWithinRoot(this.root, target, [item.data], sha);
+      refs.push(item.ref);
+    }}
+    return refs;
+  }}
+
+  async saveFile(input) {{
+    const sha256 = createHash("sha256").update(input.data).digest("hex");
+    const name = safeLeaf(input.name);
+    const objectPath = join(this.root, "file-objects", sha256.slice(0, 2), sha256);
+    const aliasPath = join(this.root, "files", sha256.slice(0, 2), sha256, name);
+    await publishWithinRoot(this.root, objectPath, [input.data], sha256);
+    await linkAliasWithinRoot(this.root, objectPath, aliasPath, sha256);
+    return {{ attachmentId: `sha256:${{sha256}}`, name, bytes: input.data.byteLength }};
+  }}
+
+  async saveFileStream(input) {{
+    const name = safeLeaf(input.name);
+    const stored = await publishWithinRoot(
+      this.root,
+      (sha) => join(this.root, "file-objects", sha.slice(0, 2), sha),
+      input.data,
+      null,
+      input.signal,
+    );
+    input.signal?.throwIfAborted();
+    const aliasPath = join(this.root, "files", stored.sha256.slice(0, 2), stored.sha256, name);
+    await linkAliasWithinRoot(this.root, stored.target, aliasPath, stored.sha256);
+    input.signal?.throwIfAborted();
+    return {{ attachmentId: `sha256:${{stored.sha256}}`, name, bytes: stored.bytes }};
+  }}
+}}
+"#
+    )
+}
+
 impl DshSdkDriver {
     fn spawn(host: &RoleRuntimeHost) -> Result<Self, String> {
         let dir = host.rt_root.join("dsh");
@@ -2144,8 +2442,11 @@ impl DshSdkDriver {
             Protocol::AnthropicMessages => "anthropic-messages",
         };
         let (request_ms, retry_delay_ms) = launch_budget(host.spec.timeout_secs);
+        let dsh_input = dsh_model_input_yaml(host.spec.vision);
+        let attachment_overlay =
+            dsh_attachment_overlay(&host.ro_dir, Some(&host.rt_root), &host.install_root)?;
         let mut overlay = format!(
-            "- id: agent-default-model\n  config:\n    provider: gewu\n    model: {}\n- id: llm-pi-ai\n  config:\n    providers:\n      gewu:\n        apiKeyEnv: GEWU_NATIVE_KEY\n        api: {}\n        baseURL: {}\n        timeoutMs: {}\n        streamIdleTimeoutMs: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 2\n          backoff:\n            initialDelayMs: {}\n            maxDelayMs: {}\n        models:\n          - id: {}\n- id: session-title-llm\n  disabled: true\n- id: tool-ask-user\n  disabled: true\n- id: user-questions\n  disabled: true\n- id: present\n  disabled: true\n- id: tool-schedule\n  disabled: true\n- id: schedule\n  disabled: true\n- id: tool-plugin-manager\n  disabled: true\n",
+            "- id: agent-default-model\n  config:\n    provider: gewu\n    model: {}\n- id: llm-pi-ai\n  config:\n    providers:\n      gewu:\n        apiKeyEnv: GEWU_NATIVE_KEY\n        api: {}\n        baseURL: {}\n        timeoutMs: {}\n        streamIdleTimeoutMs: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 2\n          backoff:\n            initialDelayMs: {}\n            maxDelayMs: {}\n        models:\n          - id: {}\n            input: {}\n{}- id: session-title-llm\n  disabled: true\n- id: tool-ask-user\n  disabled: true\n- id: user-questions\n  disabled: true\n- id: present\n  disabled: true\n- id: tool-schedule\n  disabled: true\n- id: schedule\n  disabled: true\n- id: tool-plugin-manager\n  disabled: true\n",
             yaml_esc(&host.spec.model),
             yaml_esc(api),
             yaml_esc(&host.spec.base_url),
@@ -2154,6 +2455,8 @@ impl DshSdkDriver {
             retry_delay_ms,
             retry_delay_ms.saturating_mul(4),
             yaml_esc(&host.spec.model),
+            dsh_input,
+            attachment_overlay,
         );
         if let Some(socket) = host.mcp_socket.as_ref() {
             let exe_str = host.exe.display().to_string();
@@ -2741,6 +3044,11 @@ impl PiRpcDriver {
             Protocol::AnthropicMessages => "anthropic-messages",
         };
         let (request_ms, retry_delay_ms) = launch_budget(host.spec.timeout_secs);
+        let pi_input = if host.spec.vision {
+            json!(["text", "image"])
+        } else {
+            json!(["text"])
+        };
         write_json_under(
             &host.rt_root,
             &dir.join("models.json"),
@@ -2750,7 +3058,7 @@ impl PiRpcDriver {
                         "baseUrl": host.spec.base_url,
                         "api": api,
                         "apiKey": format!("!{} --print-native-key {}", host.exe.display(), host.key_file.display()),
-                        "models": [{"id": host.spec.model, "name": host.spec.model}]
+                        "models": [{"id": host.spec.model, "name": host.spec.model, "input": pi_input}]
                     }
                 }
             }),
@@ -3825,6 +4133,11 @@ impl OpencodeServeDriver {
             );
         }
         role_mcp::insert_opencode_servers(&mut mcp_map, &host.role_mcp_servers);
+        let oc_input = if host.spec.vision {
+            json!(["text", "image"])
+        } else {
+            json!(["text"])
+        };
         let mut oc_cfg = json!({
             "$schema": "https://opencode.ai/config.json",
             "provider": {
@@ -3840,6 +4153,11 @@ impl OpencodeServeDriver {
                     "models": {
                         host.spec.model.clone(): {
                             "name": host.spec.model.clone(),
+                            "attachment": host.spec.vision,
+                            "modalities": {
+                                "input": oc_input,
+                                "output": ["text"]
+                            },
                             "limit": {"context": 32000, "output": 4096}
                         }
                     }
@@ -4382,6 +4700,7 @@ fn write_codex_catalog(
     home: &Path,
     program: &Path,
     model: &str,
+    vision: bool,
 ) -> Result<Option<PathBuf>, String> {
     let codex_home = native_root.join("codex");
     fs::create_dir_all(&codex_home)
@@ -4435,6 +4754,10 @@ fn write_codex_catalog(
         ("tool_mode", Value::Null),
         ("multi_agent_version", Value::Null),
         ("supports_experimental_context", json!(false)),
+        (
+            "input_modalities",
+            codex_input_modalities(vision),
+        ),
     ] {
         obj.insert(k.to_owned(), v);
     }
@@ -4596,6 +4919,7 @@ mod tests {
             Protocol::ChatCompletions,
             "http://127.0.0.1:1/v1",
             "m1",
+            false,
             "",
             &base_perm,
             &empty_env,
@@ -4612,6 +4936,7 @@ mod tests {
             Protocol::ChatCompletions,
             "http://127.0.0.1:1/v1",
             "m1",
+            false,
             "",
             &review_perm,
             &empty_env,
@@ -4620,7 +4945,25 @@ mod tests {
             None,
             None,
         );
+        let c = compute_fingerprint(
+            "coder",
+            Program::Dsh,
+            "0.2.2-rc.5",
+            Path::new("/bin/dsh"),
+            Protocol::ChatCompletions,
+            "http://127.0.0.1:1/v1",
+            "m1",
+            true,
+            "",
+            &base_perm,
+            &empty_env,
+            &empty_sec,
+            Path::new("/nonexistent"),
+            None,
+            None,
+        );
         assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 
     #[test]

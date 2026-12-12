@@ -347,12 +347,10 @@ impl Secret {
         self
     }
 
-    /// Replace every occurrence of every held secret in `text` with `<redacted>`.
-    ///
-    /// Sorts secrets longest-first so overlapping secrets do not leave partial
-    /// suffixes behind, and also scrubs JSON-escaped, URL-percent-encoded and
-    /// standard Base64 encodings of secrets (>= 8 bytes).
-    pub fn redact(&self, text: &str) -> String {
+    /// All concrete text patterns scrubbed by [`Secret::redact`], sorted longest-first
+    /// and deduplicated: primary secret, `Secret::also` extras, JSON-escaped forms, and
+    /// URL-percent-encoded plus standard Base64 forms for secrets of length >= 8 bytes.
+    pub(crate) fn redaction_patterns(&self) -> Vec<String> {
         let mut needles: Vec<&str> = Vec::with_capacity(self.also.len() + 1);
         if !self.value.is_empty() {
             needles.push(self.value.as_str());
@@ -363,30 +361,49 @@ impl Secret {
             }
         }
         if needles.is_empty() {
-            return text.to_owned();
+            return Vec::new();
         }
         needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         needles.dedup();
-        let mut redacted = text.to_owned();
+        let mut patterns: Vec<String> = Vec::with_capacity(needles.len() * 4);
         for secret in needles {
-            if redacted.contains(secret) {
-                redacted = redacted.replace(secret, REDACTED);
-            }
+            patterns.push(secret.to_owned());
             if let Ok(quoted) = serde_json::to_string(secret) {
                 let escaped = quoted.trim_matches('"');
-                if escaped != secret && !escaped.is_empty() && redacted.contains(escaped) {
-                    redacted = redacted.replace(escaped, REDACTED);
+                if escaped != secret && !escaped.is_empty() {
+                    patterns.push(escaped.to_owned());
                 }
             }
             if secret.len() >= 8 {
                 let pct = percent_encode_secret(secret);
-                if pct != secret && redacted.contains(&pct) {
-                    redacted = redacted.replace(&pct, REDACTED);
+                if pct != secret && !pct.is_empty() {
+                    patterns.push(pct);
                 }
                 let b64 = base64_secret(secret.as_bytes());
-                if !b64.is_empty() && redacted.contains(&b64) {
-                    redacted = redacted.replace(&b64, REDACTED);
+                if !b64.is_empty() {
+                    patterns.push(b64);
                 }
+            }
+        }
+        patterns.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        patterns.dedup();
+        patterns
+    }
+
+    /// Replace every occurrence of every held secret in `text` with `<redacted>`.
+    ///
+    /// Sorts secrets longest-first so overlapping secrets do not leave partial
+    /// suffixes behind, and also scrubs JSON-escaped, URL-percent-encoded and
+    /// standard Base64 encodings of secrets (>= 8 bytes).
+    pub fn redact(&self, text: &str) -> String {
+        let patterns = self.redaction_patterns();
+        if patterns.is_empty() {
+            return text.to_owned();
+        }
+        let mut redacted = text.to_owned();
+        for pat in &patterns {
+            if redacted.contains(pat.as_str()) {
+                redacted = redacted.replace(pat.as_str(), REDACTED);
             }
         }
         redacted

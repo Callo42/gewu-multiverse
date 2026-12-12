@@ -306,6 +306,9 @@ pub struct EndpointSettings {
     /// The model id.
     #[serde(default)]
     pub model: String,
+    /// Opt-in multimodal image input support (`false` by default; omitted when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vision: bool,
     /// How many model turns one session may take (built-in only).
     #[serde(default = "default_max_turns")]
     pub max_turns: u32,
@@ -322,6 +325,7 @@ impl Default for EndpointSettings {
             base_url: String::new(),
             protocol: default_protocol(),
             model: String::new(),
+            vision: false,
             max_turns: DEFAULT_MAX_TURNS,
         }
     }
@@ -432,6 +436,9 @@ pub struct AgentProvider {
     /// The model id.
     #[serde(default)]
     pub model: String,
+    /// Opt-in multimodal image input support (`false` by default; omitted when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vision: bool,
 }
 
 impl AgentProvider {
@@ -766,8 +773,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_matrixorg_config_inherits_builtin_periodic_none_and_least_privilege() {
-        let root = crate::test_support::scratch_root("settings-matrixorg-compat");
+    fn legacy_v01_headless_config_inherits_builtin_periodic_none_and_least_privilege() {
+        let root = crate::test_support::scratch_root("settings-legacy-headless-compat");
         let path = path_in(&root);
         let legacy = r#"
 terms_acknowledged = true
@@ -864,6 +871,7 @@ harness = ""
             base_url: "http://127.0.0.1:9/v1".to_owned(),
             protocol: "responses".to_owned(),
             model: "synthetic-model".to_owned(),
+            vision: true,
         });
         agent.codex_sandbox = "full-access".to_owned();
         settings.save(&path).expect("saved");
@@ -874,6 +882,7 @@ harness = ""
             agent.provider().expect("provider").protocol(),
             Protocol::Responses
         );
+        assert!(agent.provider().expect("provider").vision);
         assert_eq!(agent.codex_sandbox, "full-access");
     }
 

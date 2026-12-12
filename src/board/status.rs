@@ -1092,6 +1092,7 @@ pub fn active_next_line(agent: &AgentView) -> Option<String> {
         && active.protocol == next.protocol
         && active.base_url == next.base_url
         && active.model == next.model
+        && active.vision == next.vision
         && active.codex_sandbox == next.codex_sandbox
     {
         return None;
@@ -1112,6 +1113,10 @@ pub fn active_next_line(agent: &AgentView) -> Option<String> {
     if active.model != next.model {
         active_parts.push(active.model.clone());
         next_parts.push(next.model.clone());
+    }
+    if active.vision != next.vision {
+        active_parts.push(if active.vision { "vision-on" } else { "vision-off" }.to_owned());
+        next_parts.push(if next.vision { "vision-on" } else { "vision-off" }.to_owned());
     }
     if active.codex_sandbox != next.codex_sandbox {
         active_parts.push(sandbox_word(active.codex_sandbox.as_deref()).to_owned());
@@ -1503,6 +1508,7 @@ mod tests {
             protocol: "chat-completions".to_owned(),
             base_url: "http://127.0.0.1:9/v1".to_owned(),
             model: "lab-chat-1".to_owned(),
+            vision: false,
             key_present: true,
             model_test: EndpointTest::NotRun,
             program_error: None,

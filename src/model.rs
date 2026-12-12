@@ -1057,6 +1057,10 @@ pub fn chat(
     })
 }
 
+/// Minimal valid 32×32 solid RGB PNG (99 bytes) used to probe multimodal
+/// endpoints when opt-in `vision` is enabled.
+pub const VISION_PROBE_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mNwaDhAU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAC3AAFvHRxC+AAAAAElFTkSuQmCC";
+
 /// Make the one minimal call the "test this endpoint" action asks for.
 ///
 /// It is a real call to the configured endpoint, with the smallest possible request:
@@ -1066,6 +1070,83 @@ pub fn probe(config: &ModelConfig) -> Result<Reply, ModelError> {
     let messages = vec![Message::user("Reply with the single word: ok")];
     let exchange = chat(config, &messages, &[], Some(4))?;
     Ok(exchange.reply)
+}
+
+/// Test the shared Chat Completions endpoint, optionally attaching a tiny
+/// valid 32×32 PNG when opt-in `vision` is enabled so text-only endpoints fail
+/// immediately at test time instead of mid-run.
+pub fn probe_with_vision(config: &ModelConfig, vision: bool) -> Result<Reply, ModelError> {
+    if !vision {
+        return probe(config);
+    }
+    if !config.endpoint.starts_with("http://") && !config.endpoint.starts_with("https://") {
+        return Err(ModelError::BadUrl {
+            endpoint: config.endpoint.clone(),
+            problem: "it must start with http:// or https://".to_owned(),
+        });
+    }
+    if config.api_key.is_empty() {
+        return Err(ModelError::MissingKey);
+    }
+    let data_url = format!("data:image/png;base64,{VISION_PROBE_PNG_BASE64}");
+    let body = serde_json::json!({
+        "model": config.model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Reply with the single word: ok"},
+                {"type": "image_url", "image_url": {"url": data_url}}
+            ]
+        }],
+        "max_tokens": 16,
+        "stream": false,
+    });
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(config.timeout))
+        .timeout_connect(Some(config.timeout))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let response = agent
+        .post(&config.endpoint)
+        .header("Content-Type", "application/json")
+        .header("Authorization", format!("Bearer {}", config.api_key.expose()))
+        .send(body.to_string())
+        .map_err(|error| ModelError::Transport {
+            endpoint: config.endpoint.clone(),
+            message: config.api_key.redact(&error.to_string()),
+        })?;
+    let status = response.status().as_u16();
+    let text = response
+        .into_body()
+        .read_to_string()
+        .map_err(|error| ModelError::Transport {
+            endpoint: config.endpoint.clone(),
+            message: config
+                .api_key
+                .redact(&format!("the reply body cannot be read: {error}")),
+        })?;
+    let redacted = config.api_key.redact(&text);
+    if !(200..=299).contains(&status) {
+        return Err(probe_status(config.endpoint.clone(), status, &redacted));
+    }
+    let wire: WireReply =
+        serde_json::from_str(&redacted).map_err(|error| ModelError::MalformedReply {
+            problem: format!("the body is not JSON of the expected shape: {error}"),
+        })?;
+    let Some(choice) = wire.choices.into_iter().next() else {
+        return Err(ModelError::MalformedReply {
+            problem: "the reply holds no choices".to_owned(),
+        });
+    };
+    Ok(Reply {
+        content: choice.message.content,
+        tool_calls: choice.message.tool_calls.unwrap_or_default(),
+        usage: wire.usage,
+        finish_reason: choice.finish_reason,
+        model: wire.model,
+        body: redacted,
+    })
 }
 
 /// The full route a base address uses for one wire protocol.
@@ -1163,6 +1244,21 @@ pub fn probe_agent(
     api_key: &Secret,
     timeout: Duration,
 ) -> Result<Reply, ModelError> {
+    probe_agent_with_vision(program, protocol, base_url, model, api_key, false, timeout)
+}
+
+/// Test one per-agent connection with a real tool call in the shape that agent's
+/// program will use, optionally attaching a tiny valid 32×32 PNG when `vision`
+/// is enabled so text-only endpoints fail immediately during setup testing.
+pub fn probe_agent_with_vision(
+    program: crate::harness::Program,
+    protocol: crate::harness::Protocol,
+    base_url: &str,
+    model: &str,
+    api_key: &Secret,
+    vision: bool,
+    timeout: Duration,
+) -> Result<Reply, ModelError> {
     let tool = probe_tool(program);
     let endpoint = protocol_endpoint(base_url, protocol);
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
@@ -1175,58 +1271,95 @@ pub fn probe_agent(
         return Err(ModelError::MissingKey);
     }
     let prompt = probe_prompt(&tool);
+    let data_url = format!("data:image/png;base64,{VISION_PROBE_PNG_BASE64}");
     let (body, shape) = match protocol {
-        crate::harness::Protocol::ChatCompletions => (
-            serde_json::json!({
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "tools": [{
-                    "type": "function",
-                    "function": {
+        crate::harness::Protocol::ChatCompletions => {
+            let user_content = if vision {
+                serde_json::json!([
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ])
+            } else {
+                serde_json::Value::String(prompt)
+            };
+            (
+                serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": user_content}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.parameters
+                        }
+                    }],
+                    "tool_choice": "auto",
+                    "max_tokens": 1024,
+                    "stream": false,
+                }),
+                ProbeShape::Chat,
+            )
+        }
+        crate::harness::Protocol::Responses => {
+            let mut input_content = vec![serde_json::json!({"type": "input_text", "text": prompt})];
+            if vision {
+                input_content.push(serde_json::json!({
+                    "type": "input_image",
+                    "image_url": data_url
+                }));
+            }
+            (
+                serde_json::json!({
+                    "model": model,
+                    "input": [{
+                        "role": "user",
+                        "content": input_content
+                    }],
+                    "tools": [{
+                        "type": "function",
                         "name": tool.name,
                         "description": tool.description,
-                        "parameters": tool.parameters
+                        "parameters": tool.parameters,
+                        "strict": false
+                    }],
+                    "tool_choice": "auto",
+                    "max_output_tokens": 2048,
+                    "stream": true,
+                }),
+                ProbeShape::Responses,
+            )
+        }
+        crate::harness::Protocol::AnthropicMessages => {
+            let user_content = if vision {
+                serde_json::json!([
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": VISION_PROBE_PNG_BASE64
+                        }
                     }
-                }],
-                "tool_choice": "auto",
-                "max_tokens": 1024,
-                "stream": false,
-            }),
-            ProbeShape::Chat,
-        ),
-        crate::harness::Protocol::Responses => (
-            serde_json::json!({
-                "model": model,
-                "input": [{
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": prompt}]
-                }],
-                "tools": [{
-                    "type": "function",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                    "strict": false
-                }],
-                "tool_choice": "auto",
-                "max_output_tokens": 2048,
-                "stream": true,
-            }),
-            ProbeShape::Responses,
-        ),
-        crate::harness::Protocol::AnthropicMessages => (
-            serde_json::json!({
-                "model": model,
-                "max_tokens": 1024,
-                "messages": [{"role": "user", "content": prompt}],
-                "tools": [{
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.parameters
-                }],
-            }),
-            ProbeShape::Anthropic,
-        ),
+                ])
+            } else {
+                serde_json::Value::String(prompt)
+            };
+            (
+                serde_json::json!({
+                    "model": model,
+                    "max_tokens": 1024,
+                    "messages": [{"role": "user", "content": user_content}],
+                    "tools": [{
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.parameters
+                    }],
+                }),
+                ProbeShape::Anthropic,
+            )
+        }
     };
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))

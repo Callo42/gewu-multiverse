@@ -78,6 +78,7 @@ fn view(count: usize) -> BoardView {
                 protocol: "chat-completions".to_owned(),
                 base_url: "https://model.example/v1".to_owned(),
                 model: "demo-model".to_owned(),
+                vision: false,
                 key_present: true,
                 model_test: EndpointTest::NotRun,
                 program_error: None,
@@ -114,6 +115,7 @@ fn view(count: usize) -> BoardView {
             base_url: "https://model.example/v1".to_owned(),
             protocol: "chat-completions".to_owned(),
             model: "demo-model".to_owned(),
+            vision: false,
             key_present: true,
             test: EndpointTest::NotRun,
         },
@@ -273,6 +275,7 @@ fn capture_the_model_form_warnings_upgrade_and_quit_warning() {
         base_url: "https://model.example/v1".to_owned(),
         protocol: "chat-completions".to_owned(),
         model: "demo-model".to_owned(),
+        vision: false,
         key_present: true,
         test: EndpointTest::Passed {
             answer: "the model answered".to_owned(),

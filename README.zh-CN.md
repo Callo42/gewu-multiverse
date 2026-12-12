@@ -89,6 +89,7 @@ runtime_idle_secs = 300
 base_url = "https://api.example.com/v1"
 protocol = "chat-completions"
 model = "your-model-id"
+# vision = true               # 按需开启多模态图像输入（默认 false）
 max_turns = 24
 
 [[agents]]
@@ -167,7 +168,7 @@ cargo install --git https://github.com/Callo42/gewu-multiverse
 gewu-multiverse
 ```
 
-1. **首次启动：** 阅读并确认本机隔离提示（`y`）、填写默认模型地址与密钥（`t` 测试连通）、创建初始角色，选中角色按 `⏎` → `e` 编写 `instruction.md`。按 `s` 启停角色，按 `p` 切换或安装 Harness，按 `f` 查看本机 Forgejo 地址与管理员口令重置，按 `?` 查看全部快捷键。
+1. **首次启动：** 阅读并确认本机隔离提示（`y`）、填写默认模型地址与密钥（若使用多模态模型，可在 `model` 下方按 `←→` 开启 `image input`；按 `t` 测试连通，开启视觉时会自动发送 `32×32` PNG 实测）、创建初始角色，选中角色按 `⏎` → `e` 编写 `instruction.md`。按 `s` 启停角色，按 `g` 发送运行中引导，按 `p` 切换或安装 Harness，按 `f` 查看本机 Forgejo 地址与管理员口令重置，按 `?` 查看全部快捷键。
 2. **自动附着后台守护进程：** 若同一数据目录已有 `gewu-multiverse --headless` 在运行，直接启动 `gewu-multiverse` 会自动附着为实时终端看板。按 `q` 仅断开界面、Forgejo 与角色继续运行；按 `Q` 可安全停止后台守护进程。
 3. **脚本演示模式（不启动真实 Forgejo）：** `gewu-multiverse --demo`
 
@@ -195,6 +196,9 @@ gewu-multiverse --configure \
   --context-view open_pulls \
   --env REVIEW_STRICT=1 \
   --secret-env-file WEBHOOK_TOKEN=/run/secrets/external.token
+
+# 可选：为角色开启多模态图像输入并用真实 32×32 PNG 测试连通：
+gewu-multiverse --configure --agent coder --vision --test-model
 
 # 2a. 启动标准前台守护进程（适配 systemd）：
 gewu-multiverse --configure --start-all
@@ -230,11 +234,19 @@ gewu-multiverse --status --json
 - **`redirect`：** 置顶排队并优雅中断当前轮次（保持热常驻运行时不重启），完整保留 `workspace/` 已有改动并立即以新指令启动新一轮。
 - **停机静默铁律：** 处于 `desired = "stopped"` 的角色默认拒绝引导并提示先启动或显式传 `--wake`（TUI 需按 `y` 明确确认）。所有引导均经密钥脱敏并写入 `transcript.jsonl`（`operator_steer`）与 `run.log`。
 
-## `v0.3.0` 升级与向后兼容承诺
+## 按需开启多模态图像输入（`v0.3.1`）
 
-从 `v0.1.x` / `v0.2.x`（包括下游 `matrixorg` 无头部署）平滑升级至 `v0.3.0` **零破坏**：
+模型图像输入能力默认关闭（`vision = false`），可在全局 `[endpoint]`（新创建的原生角色自动继承）或单角色 `[agents.provider]` 按需开启：
 
-- 既有未声明 `default_harness`、`wake_mode`、`default_context` 的老 `multiverse.toml` 自动沿用原有引擎（含 `built-in`）、`wake_mode = "periodic"`、`context = "none"` 与最小 Forgejo 权限，绝不静默切换。
+- **三端统一开关：** 支持在 `multiverse.toml` 中配置 `vision = true`、通过命令行 `gewu-multiverse --configure [--agent <role>] --vision`（或 `--no-vision`）切换，或在 TUI 模型配置界面（看板或角色页按 `m`）的 `model` 字段正下方用 `←→` 直接切换 `image input: on / off`。状态同步呈现在 `--status --json`、角色详情标题（`· vision`）及 Program 界面（`active run` / `next run`）。
+- **四款 Harness 一致对齐：** 开启 `vision = true` 后，`dsh 0.2.2-rc.5`、`pi 1.8.0`、`codex 0.174.0` 与 `opencode 2.4.5` 均统一声明 `["text", "image"]` 输入模态，在 Landlock 沙盒内同时打通外部 MCP `image` 返回块与工作区本地图片读取（并为 DSH `attachment-local` 配置有界默认上限：单图 `10 MiB`、单消息 `8` 张、单消息总量 `24 MiB`）；关闭时四款 Harness 均显式锁定 `["text"]`，避免向纯文本模型发送图片。旧版 `built-in` 引擎维持纯文本并拒绝开启 `vision`。
+- **真实读图探针与全量无损日志：** 开启 `vision = true` 时，TUI 按 `t` 或 CLI `--test-model` 会按当前协议（`chat-completions` / `responses` / `anthropic-messages`）携带一张极小的合法 `32×32` PNG 实测接口，若所配模型不支持图像则立刻报错提示。`transcript.jsonl` 保持精简纯文本回放，`native-events.jsonl` 在常规密钥脱敏后完整无损留存原始事件流。
+
+## `v0.3.1` 升级与向后兼容承诺
+
+从 `v0.1.x` / `v0.2.x` / `v0.3.0`（包括既有无头自动化部署）平滑升级至 `v0.3.1` **零破坏**：
+
+- 既有未声明 `default_harness`、`wake_mode`、`default_context` 或 `vision` 的老 `multiverse.toml` 自动沿用原有引擎（含 `built-in`）、`wake_mode = "periodic"`、`context = "none"`、`vision = false` 与最小 Forgejo 权限，绝不静默切换。
 - `--headless --allow-idle`、`--control`、`--configure`、`--status --json` 及 `headless-status.json` 既有接口与字段 100% 兼容。
 - `desired = "stopped"` 在所有唤醒模式下严格保持 **0 次唤醒、0 次模型调用**。
 - 新默认值（`dsh`、`wake_mode = "hybrid"`、`default_context = "self"`）仅作用于**全新安装**或显式配置开启的场景。
