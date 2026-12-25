@@ -66,6 +66,54 @@ impl WakeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkspaceAccess {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
+impl WorkspaceAccess {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "read-write",
+            Self::ReadOnly => "read-only",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "read-write" => Some(Self::ReadWrite),
+            "read-only" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolProfile {
+    #[default]
+    Default,
+    McpOnly,
+}
+
+impl ToolProfile {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::McpOnly => "mcp-only",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "mcp-only" => Some(Self::McpOnly),
+            _ => None,
+        }
+    }
+}
+
 /// Mechanical context reconstruction mode before each stateless wakeup.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -405,6 +453,12 @@ pub struct AgentSettings {
     /// product's enforced Landlock.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub codex_sandbox: String,
+    /// Optional kernel-enforced workspace access (`read-write` or `read-only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_access: Option<String>,
+    /// Optional local-tool policy (`default` or `mcp-only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_profile: Option<String>,
     /// Optional per-role wake mode override (`periodic`, `event`, or `hybrid`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_mode: Option<String>,
@@ -506,6 +560,35 @@ impl AgentSettings {
         .to_owned();
     }
 
+    pub fn workspace_access(&self) -> WorkspaceAccess {
+        self.workspace_access
+            .as_deref()
+            .and_then(WorkspaceAccess::parse)
+            .unwrap_or_default()
+    }
+
+    pub fn tool_profile(&self) -> ToolProfile {
+        self.tool_profile
+            .as_deref()
+            .and_then(ToolProfile::parse)
+            .unwrap_or_default()
+    }
+
+    pub fn workspace_read_only(&self) -> bool {
+        self.workspace_access() == WorkspaceAccess::ReadOnly
+            || self.tool_profile() == ToolProfile::McpOnly
+    }
+
+    pub fn set_workspace_access(&mut self, access: WorkspaceAccess) {
+        self.workspace_access = (access != WorkspaceAccess::ReadWrite)
+            .then(|| access.id().to_owned());
+    }
+
+    pub fn set_tool_profile(&mut self, profile: ToolProfile) {
+        self.tool_profile =
+            (profile != ToolProfile::Default).then(|| profile.id().to_owned());
+    }
+
     /// Effective wake mode for this role, inheriting global default when omitted.
     pub fn effective_wake_mode(&self, global: WakeMode) -> WakeMode {
         self.wake_mode
@@ -592,6 +675,24 @@ impl Settings {
             }
             Err(error) => return Err(format!("{} cannot be read: {error}", path.display())),
         };
+        for agent in &settings.agents {
+            if let Some(value) = agent.workspace_access.as_deref()
+                && WorkspaceAccess::parse(value).is_none()
+            {
+                return Err(format!(
+                    "agent `{}` has invalid workspace_access `{value}`; expected read-write or read-only",
+                    agent.name
+                ));
+            }
+            if let Some(value) = agent.tool_profile.as_deref()
+                && ToolProfile::parse(value).is_none()
+            {
+                return Err(format!(
+                    "agent `{}` has invalid tool_profile `{value}`; expected default or mcp-only",
+                    agent.name
+                ));
+            }
+        }
         // A file written before `next_agent` existed still must not reuse a name it
         // has ever held: the names in it are the floor.
         let names = settings.names();
@@ -643,6 +744,8 @@ impl Settings {
             harness: String::new(),
             provider: None,
             codex_sandbox: String::new(),
+            workspace_access: None,
+            tool_profile: None,
             wake_mode: None,
             wake_interval_secs: None,
             context: None,
@@ -811,6 +914,63 @@ harness = ""
             RoleContextConfig::default()
         );
         assert!(agent.effective_permissions().is_default());
+        assert_eq!(agent.workspace_access(), WorkspaceAccess::ReadWrite);
+        assert_eq!(agent.tool_profile(), ToolProfile::Default);
+        assert!(!agent.workspace_read_only());
+        read.save(&path).expect("save legacy defaults");
+        let saved = fs::read_to_string(&path).expect("saved legacy");
+        assert!(!saved.contains("workspace_access"));
+        assert!(!saved.contains("tool_profile"));
+    }
+
+    #[test]
+    fn hardening_options_round_trip_and_invalid_values_fail_closed() {
+        let root = crate::test_support::scratch_root("settings-hardening-options");
+        let path = path_in(&root);
+        let mut settings = Settings::default();
+        settings.add_agent("agent-1", Desired::Stopped).expect("agent");
+        let agent = settings.agent_mut("agent-1").expect("agent");
+        agent.set_workspace_access(WorkspaceAccess::ReadOnly);
+        agent.set_tool_profile(ToolProfile::McpOnly);
+        assert!(agent.workspace_read_only());
+        settings.save(&path).expect("save");
+        let loaded = Settings::load(&path).expect("load");
+        let agent = loaded.agent("agent-1").expect("agent");
+        assert_eq!(agent.workspace_access(), WorkspaceAccess::ReadOnly);
+        assert_eq!(agent.tool_profile(), ToolProfile::McpOnly);
+
+        for (field, value) in [("workspace_access", "writable"), ("tool_profile", "all-tools")] {
+            let text = format!(
+                "next_agent = 2\n[[agents]]\nname = \"agent-1\"\ndesired = \"stopped\"\n{field} = \"{value}\"\n"
+            );
+            fs::write(&path, text).expect("invalid fixture");
+            let error = Settings::load(&path).expect_err("invalid value must fail closed");
+            assert!(error.contains(field), "{error}");
+        }
+    }
+
+    #[test]
+    fn mcp_only_implies_read_only_even_without_a_workspace_override() {
+        let mut agent = AgentSettings {
+            name: "agent-1".to_owned(),
+            desired: "stopped".to_owned(),
+            harness: String::new(),
+            provider: None,
+            codex_sandbox: String::new(),
+            workspace_access: None,
+            tool_profile: Some("mcp-only".to_owned()),
+            wake_mode: None,
+            wake_interval_secs: None,
+            context: None,
+            permissions: None,
+            env: BTreeMap::new(),
+        };
+        assert_eq!(agent.workspace_access(), WorkspaceAccess::ReadWrite);
+        assert!(agent.workspace_read_only());
+        agent.set_tool_profile(ToolProfile::Default);
+        agent.set_workspace_access(WorkspaceAccess::ReadWrite);
+        assert_eq!(agent.workspace_access, None);
+        assert_eq!(agent.tool_profile, None);
     }
 
     #[test]

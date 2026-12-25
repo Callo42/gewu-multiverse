@@ -103,6 +103,12 @@ pub const ROLE_PLAN_FILE: &str = "role.json";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoleRunPlan {
+    /// Effective read-only workspace policy, including the MCP-only profile.
+    #[serde(default)]
+    pub workspace_read_only: bool,
+    /// Effective tool profile (`default` or `mcp-only`; empty is legacy default).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_profile: String,
     /// Why this wakeup started (`scheduled`, `manual`, or `event: ...`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wake_reason: String,
@@ -149,7 +155,9 @@ impl RoleRunPlan {
 
     /// Whether this role plan carries any non-default fields worth writing.
     pub fn is_empty(&self) -> bool {
-        self.wake_reason.is_empty()
+        !self.workspace_read_only
+            && self.tool_profile.is_empty()
+            && self.wake_reason.is_empty()
             && self.context.is_none()
             && self.permissions.is_none()
             && self.env.is_empty()
@@ -488,6 +496,9 @@ pub struct RunFacts {
     /// comment. Remote work is the strongest fact a run can record.
     #[serde(default)]
     pub remote: bool,
+    /// Accepted non-comment Forgejo state mutations, including formal reviews.
+    #[serde(default)]
+    pub state_mutations: u32,
     /// At least one read (or other non-write tool call) succeeded.
     #[serde(default)]
     pub read: bool,
@@ -890,15 +901,22 @@ pub fn facts_from_records(run_dir: &Path) -> RunFacts {
                             facts.wrote = true;
                         }
                     }
+                    Some("reviewed") => {
+                        facts.remote = true;
+                        facts.wrote = true;
+                        if outcome.contains("(APPROVED)") || outcome.contains("(REQUEST_CHANGES)") {
+                            facts.state_mutations = facts.state_mutations.saturating_add(1);
+                        }
+                    }
                     Some(
                         "created_issue"
                         | "updated_issue"
-                        | "reviewed"
                         | "merged"
                         | "created_repository",
                     ) => {
                         facts.remote = true;
                         facts.wrote = true;
+                        facts.state_mutations = facts.state_mutations.saturating_add(1);
                     }
                     Some("already_open") => {
                         if let Some(number) = number {
@@ -1838,6 +1856,38 @@ mod tests {
             vec!["pull request #3 from feature".to_owned()],
             "a push beside an existing request did not name the request"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mutation_facts_include_state_changes_but_not_comment_reviews() {
+        let root = scratch_root("mutation-facts");
+        let run_dir = root.join("run-1700000000010-0001");
+        fs::create_dir_all(&run_dir).expect("run dir");
+        let mut transcript = crate::transcript::Transcript::open(&run_dir).expect("transcript");
+        for (index, tool, action, outcome) in [
+            (1, crate::forgejo_tools::CREATE_ISSUE, "created_issue", "created team/repo#9"),
+            (2, crate::forgejo_tools::REVIEW_PULL_REQUEST, "reviewed", "reviewed team/repo#4 (COMMENT)"),
+            (3, crate::forgejo_tools::REVIEW_PULL_REQUEST, "reviewed", "reviewed team/repo#4 (APPROVED)"),
+            (4, crate::forgejo_tools::REVIEW_PULL_REQUEST, "reviewed", "reviewed team/repo#4 (REQUEST_CHANGES)"),
+        ] {
+            transcript
+                .append(&Record::forgejo_result_with_branch(
+                    0,
+                    index,
+                    tool,
+                    Some("team/repo"),
+                    Some(4),
+                    outcome,
+                    None,
+                    Some(action),
+                    None,
+                ))
+                .expect("mutation record");
+        }
+        let facts = facts_from_records(&run_dir);
+        assert_eq!(facts.state_mutations, 3);
+        assert!(facts.comments.is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 

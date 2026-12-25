@@ -250,6 +250,8 @@ desired = "stopped"           # 停止状态下严格保证 0 次唤醒、0 次�
 harness = "pi"
 wake_mode = "hybrid"
 wake_interval_secs = 600
+workspace_access = "read-only"  # 可选：read-write（默认）| read-only
+tool_profile = "mcp-only"       # 可选：default | mcp-only（同时强制只读工作区）
 [agents.context]
 mode = "self"
 hydrate_cmd = "python3 scripts/check_alerts.py --summary"  # 在同一 Landlock 沙盒内执行
@@ -265,13 +267,15 @@ SERVICE_ENV = "staging"       # 配合 credentials.toml 中 0600 的 [agent_env_
 
 - **经子进程实测核验的内核 Landlock 沙盒（非虚拟机/容器）：** 全仓启用 `#![forbid(unsafe_code)]`，以当前本机用户运行；启动前经子进程真实读写探测通过后才宣告 Landlock 生效。可写路径仅限角色自身 `workspace/` 与非可写父目录下的精确运行时叶子目录，且逐级以 `O_NOFOLLOW` 打开，杜绝符号链接越狱，屏蔽 `$HOME`、`credentials.toml`、`headless.sock.cookie`、Forgejo 数据目录、`/run/user/*`、`/dev/shm` 及兄弟角色工作区。在支持 Landlock ABI v6+ 的 Linux 内核上自动开启 `Scope::Signal` 与 `Scope::AbstractUnixSocket`（在较早的 Landlock 内核上文件系统隔离同样生效，但同 UID 信号隔离不受 Landlock 限制，`/proc` 可见性取决于宿主机 `hidepid` 与 Yama `ptrace_scope` 配置；亦支持 `GEWU_CONFINEMENT=bwrap` 或 `unshare` 命名空间隔离）。
 - **能力认证 IPC 与全链路凭据脱敏：** 所有 Supervisor 通信通道（`headless.sock`、`runtime.sock`、`mcp.sock`、本地 `GitProxy`）均强制核验 `SO_PEERCRED`、256 位 `0600` 随机 Cookie 或单实例代理凭据；`mcp.json` 严禁在 `command`/`args`/`url` 中展开 `${SECRET}`；所有日志、回放与 `native-events.jsonl` 均通过统一的 `Secret::redaction_patterns()` 自动抹除原始、JSON 转义、URL 百分号编码及 Base64 形式的密钥。
+- **全引擎零上游密钥沙盒模型代理：** 四款原生引擎与三种协议统一经过 Supervisor 持有的本机 `ModelProxy`。只有每次启动随机生成的代理令牌会写入 `0600` 引擎配置文件；真实上游密钥仅存在 Supervisor 内存中，只在固定上游跳转时注入，绝不随重定向或受限进程环境泄露。
+- **跨轮运行时隔离与防空转调度：** 禁止 DSH 会话落盘，并在每轮前后以 `O_NOFOLLOW` 安全清理运行时临时目录及会话残留，绝不跟随符号链接。可选 `workspace_access = "read-only"` 与 `tool_profile = "mcp-only"` 分别提供内核强制只读工作区与纯 MCP 工具面。所有失败均执行指数退避；连续无进展的自主运行会逐步降频，纯事件模式角色会暂停并等待新事件。
 - **仅本机回环的 Forgejo 与双机字节级可复现发布：** Forgejo 仅监听 `127.0.0.1`，不暴露任何外部端口，零云端依赖。每次正式发布均在两台不同路径的独立干净 Runner 上构建并经 `ci/verify-reproducible.sh --self-test` 校验字节级一致，同时对内置 Forgejo `17.0.0` 执行固定 SHA-256 与上游 PGP 签名双重核验。
 
 ---
 
 ## 平滑升级、目录速查与完全卸载
 
-从既有 `multiverse.toml` 配置升级至 `v0.3.2` **保持向后兼容**：未显式声明新字段的既有 `multiverse.toml` 自动保持原有引擎、周期调度、`vision = false` 与最小权限集不变（执行 `sh install.sh <tag>` 可随时固定或确定性回退至任意已发布版本）。
+从既有 `multiverse.toml` 配置升级至 `v0.3.3` **保持向后兼容**：未显式声明新字段的既有 `multiverse.toml` 自动保持原有引擎、周期调度、`vision = false`、`workspace_access = "read-write"` 与 `tool_profile = "default"` 最小权限集不变（执行 `sh install.sh <tag>` 可随时固定或确定性回退至任意已发布版本）。
 
 | 用途 | 默认路径（可通过 `--config-dir` / `--state-dir` / `--data-dir` 重定向） |
 | :--- | :--- |

@@ -536,6 +536,8 @@ impl EngineApi for FakeEngine {
                 active_program: None,
                 next_program: None,
                 codex_sandbox: None,
+                workspace_access: "read-write".to_owned(),
+                tool_profile: "default".to_owned(),
                 pending_steers: agent.pending_steers,
                 last_steer_summary: agent.last_steer_summary.clone(),
                 last_steer_at: agent.last_steer_at,
@@ -651,6 +653,12 @@ impl EngineApi for FakeEngine {
             }
             Command::SetAgentCodexSandbox { name, mode } => {
                 self.notice = Some(format!("{name}'s Codex sandbox is {mode}"));
+            }
+            Command::SetAgentWorkspaceAccess { name, access } => {
+                self.notice = Some(format!("{name}'s workspace access is {access}"));
+            }
+            Command::SetAgentToolProfile { name, profile } => {
+                self.notice = Some(format!("{name}'s tool profile is {profile}"));
             }
             Command::InstallProgram { id } => {
                 if let Some(program) = self.programs.iter_mut().find(|program| program.id == id) {

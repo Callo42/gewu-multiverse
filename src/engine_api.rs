@@ -290,6 +290,10 @@ pub struct AgentView {
     pub next_program: Option<RunProgramView>,
     /// The selected Codex sandbox mode (`native`/`full-access`), when Codex.
     pub codex_sandbox: Option<String>,
+    #[serde(default)]
+    pub workspace_access: String,
+    #[serde(default)]
+    pub tool_profile: String,
     /// Number of durable operator steers queued for the next run.
     #[serde(default)]
     pub pending_steers: usize,
@@ -455,6 +459,14 @@ pub enum Command {
     SetAgentCodexSandbox {
         name: String,
         mode: String,
+    },
+    SetAgentWorkspaceAccess {
+        name: String,
+        access: String,
+    },
+    SetAgentToolProfile {
+        name: String,
+        profile: String,
     },
     /// Install one native program into the product's data directory.
     InstallProgram {

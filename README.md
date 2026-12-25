@@ -250,6 +250,8 @@ desired = "stopped"           # strictly 0 wakes and 0 model calls while stopped
 harness = "pi"
 wake_mode = "hybrid"
 wake_interval_secs = 600
+workspace_access = "read-only"  # optional: read-write (default) | read-only
+tool_profile = "mcp-only"       # optional: default | mcp-only (implies read-only)
 [agents.context]
 mode = "self"
 hydrate_cmd = "python3 scripts/check_alerts.py --summary"  # runs inside same Landlock sandbox
@@ -265,13 +267,15 @@ SERVICE_ENV = "staging"       # paired with 0600 [agent_env_secrets.ops] in cred
 
 - **Verified kernel Landlock sandbox (not a VM/container):** Runs as your local OS user under `#![forbid(unsafe_code)]`. Landlock is claimed only after a live child probe proves enforcement, opening writable grants (`workspace/` plus isolated per-role runtime leaf directories under a non-writable parent) component-by-component with `O_NOFOLLOW` so symlinks can never escape to `$HOME`, `credentials.toml`, `headless.sock.cookie`, Forgejo data, `/run/user/*`, `/dev/shm`, or sibling workspaces. Automatically enables `Scope::Signal` and `Scope::AbstractUnixSocket` on Linux kernels with Landlock ABI v6+ (on older Landlock kernels, filesystem confinement still applies, while same-UID signal isolation is not enforced by Landlock and `/proc` visibility follows host `hidepid` / Yama `ptrace_scope` settings; opt-in `GEWU_CONFINEMENT=bwrap` or `unshare` is also supported).
 - **Capability-authenticated IPC & zero secrets in `argv`/logs:** Every supervisor channel (`headless.sock`, `runtime.sock`, `mcp.sock`, loopback `GitProxy`) enforces `SO_PEERCRED` and/or a 256-bit `0600` cookie or per-instance proxy credential. `mcp.json` forbids `${SECRET}` interpolation in `command`/`args`/`url` (allowing only `env` and HTTP `headers`). All logs, transcripts, and `native-events.jsonl` scrub raw, JSON-escaped, URL-percent-encoded, and Base64 secret forms via unified `Secret::redaction_patterns()`.
+- **Universal zero-key model transport:** Every native harness and protocol uses a supervisor-owned loopback `ModelProxy`. Only a fresh random proxy token reaches mode-0600 harness files; the upstream key stays in supervisor memory, is injected only on the fixed upstream hop, and is never exposed through redirects or the confined environment.
+- **Cross-turn isolation & anti-spin scheduling:** DSH disk persistence is disabled and runtime scratch/session trees are scrubbed before and after every turn with symlink-safe `O_NOFOLLOW` cleanup. Optional `workspace_access = "read-only"` and `tool_profile = "mcp-only"` add kernel-enforced workspace and local-tool restrictions. Failures always back off exponentially, while repeated no-progress autonomous runs slow down and event-only roles park until fresh work arrives.
 - **Loopback-only Forgejo & byte-identical reproducible releases:** Forgejo binds exclusively to `127.0.0.1` with zero external port or cloud dependency. Official releases build across two independent clean runners at distinct filesystem paths (`ci/verify-reproducible.sh --self-test`) and verify bundled Forgejo `17.0.0` against both its pinned SHA-256 and upstream PGP signing key.
 
 ---
 
 ## Compatibility, File Map & Uninstall
 
-Upgrading from earlier `multiverse.toml` installations is **non-breaking**: existing `multiverse.toml` files without `default_harness`, `wake_mode`, `default_context`, or `vision` keep their exact prior engine, periodic schedule, `vision = false`, and least-privilege toolset (`sh install.sh <tag>` pins or rolls back to any published release deterministically).
+Upgrading from earlier `multiverse.toml` installations is **non-breaking**: existing files keep their prior engine, schedule, `vision = false`, `workspace_access = "read-write"`, and `tool_profile = "default"` when those fields are absent (`sh install.sh <tag>` pins or rolls back to any published release deterministically). Invalid hardening values fail closed instead of silently becoming writable.
 
 | Purpose | Default Path (relocatable via `--config-dir` / `--state-dir` / `--data-dir`) |
 | :--- | :--- |

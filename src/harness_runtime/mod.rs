@@ -77,6 +77,10 @@ pub struct RoleRuntimeSpec {
     pub vision: bool,
     #[serde(default)]
     pub codex_sandbox: String,
+    #[serde(default)]
+    pub workspace_read_only: bool,
+    #[serde(default)]
+    pub tool_profile: String,
     pub timeout_secs: u64,
     pub idle_secs: u64,
     #[serde(default)]
@@ -191,6 +195,8 @@ pub fn compute_fingerprint(
     model: &str,
     vision: bool,
     codex_sandbox: &str,
+    workspace_read_only: bool,
+    tool_profile: &str,
     permissions: &RolePermissions,
     role_env: &BTreeMap<String, String>,
     role_secrets: &BTreeMap<String, Secret>,
@@ -214,6 +220,12 @@ pub fn compute_fingerprint(
     feed(&mut hasher, "model", model);
     feed(&mut hasher, "vision", if vision { "1" } else { "0" });
     feed(&mut hasher, "codex_sandbox", codex_sandbox);
+    feed(
+        &mut hasher,
+        "workspace_read_only",
+        if workspace_read_only { "1" } else { "0" },
+    );
+    feed(&mut hasher, "tool_profile", tool_profile);
     if let Ok(p) = serde_json::to_string(permissions) {
         feed(&mut hasher, "permissions", &p);
     }
@@ -1048,6 +1060,9 @@ trait RuntimeExecutor {
         ctrl_rx: &mpsc::Receiver<ControlTask>,
     );
     fn shutdown(&mut self);
+    fn exit_requested(&self) -> bool {
+        false
+    }
 }
 
 impl RuntimeExecutor for RoleRuntimeHost {
@@ -1069,6 +1084,10 @@ impl RuntimeExecutor for RoleRuntimeHost {
 
     fn shutdown(&mut self) {
         RoleRuntimeHost::shutdown(self);
+    }
+
+    fn exit_requested(&self) -> bool {
+        self.exit_after_turn
     }
 }
 
@@ -1335,6 +1354,9 @@ fn run_runtime_socket_loop(
                     &task.counter,
                     &ctrl_rx,
                 );
+                if executor.exit_requested() {
+                    shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 while let Ok(ctrl) = ctrl_rx.try_recv() {
                     match ctrl {
                         ControlTask::Steer { reply, .. } => {
@@ -1441,8 +1463,8 @@ struct RoleRuntimeHost {
     /// Canonicalized role workspace and harness install root.
     workspace: PathBuf,
     install_root: PathBuf,
-    /// Held in supervisor memory so DSH respawns never read a key back from disk.
-    model_secret: Secret,
+    /// Per-boot proxy token held for DSH respawns; never the upstream key.
+    proxy_secret: Secret,
     key_file: PathBuf,
     git_config: PathBuf,
     skills: Vec<PathBuf>,
@@ -1459,6 +1481,7 @@ struct RoleRuntimeHost {
     model_url: Option<String>,
     model_catalog: Option<PathBuf>,
     driver: Option<Box<dyn ResidentDriver>>,
+    exit_after_turn: bool,
 }
 
 trait ResidentDriver {
@@ -1475,7 +1498,199 @@ trait ResidentDriver {
     fn shutdown(&mut self);
 }
 
+fn scrub_io(error: nix::errno::Errno) -> std::io::Error {
+    std::io::Error::from_raw_os_error(error as i32)
+}
+
+fn normalize_scrub_dir(fd: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        fs::Permissions::from_mode(0o700),
+    )
+}
+
+fn open_scrub_child(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    match openat(
+        parent,
+        name,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(probe) => {
+            normalize_scrub_dir(&probe)?;
+            match openat(
+                parent,
+                name,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => Ok(Some(fd)),
+                Err(Errno::ENOENT) => Ok(None),
+                Err(error) => Err(scrub_io(error)),
+            }
+        }
+        Err(Errno::ENOENT) => Ok(None),
+        Err(error) => Err(scrub_io(error)),
+    }
+}
+
+fn remove_scrub_entry(parent: &std::os::fd::OwnedFd, name: &std::ffi::OsStr, dir: bool) -> std::io::Result<()> {
+    use nix::errno::Errno;
+    use nix::unistd::{UnlinkatFlags, unlinkat};
+    let flags = if dir {
+        UnlinkatFlags::RemoveDir
+    } else {
+        UnlinkatFlags::NoRemoveDir
+    };
+    match unlinkat(parent, name, flags) {
+        Ok(()) | Err(Errno::ENOENT) => Ok(()),
+        Err(error) => Err(scrub_io(error)),
+    }
+}
+
+fn clear_open_scrub_dir(dir: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    use std::os::fd::AsRawFd;
+    normalize_scrub_dir(dir)?;
+    let entries: Vec<std::ffi::OsString> = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    for name in entries {
+        match openat(
+            dir,
+            name.as_os_str(),
+            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(probe) => {
+                normalize_scrub_dir(&probe)?;
+                match openat(
+                    dir,
+                    name.as_os_str(),
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(child) => {
+                        clear_open_scrub_dir(&child)?;
+                        drop(child);
+                        remove_scrub_entry(dir, &name, true)?;
+                    }
+                    Err(Errno::ENOENT) => {}
+                    Err(Errno::ELOOP | Errno::ENOTDIR) => remove_scrub_entry(dir, &name, false)?,
+                    Err(error) => return Err(scrub_io(error)),
+                }
+            }
+            Err(Errno::ENOENT) => {}
+            Err(Errno::ELOOP | Errno::ENOTDIR) => remove_scrub_entry(dir, &name, false)?,
+            Err(error) => return Err(scrub_io(error)),
+        }
+    }
+    Ok(())
+}
+
+fn clear_scrub_tree(rt_root: &Path, relative: &str) -> std::io::Result<()> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::Mode;
+    use std::ffi::OsStr;
+    let root = open(
+        rt_root,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(scrub_io)?;
+    let components: Vec<&str> = relative.split('/').filter(|part| !part.is_empty()).collect();
+    let Some((leaf, parents)) = components.split_last() else {
+        return Ok(());
+    };
+    let mut parent = root;
+    for component in parents {
+        let Some(next) = open_scrub_child(&parent, OsStr::new(component))? else {
+            return Ok(());
+        };
+        parent = next;
+    }
+    match openat(
+        &parent,
+        OsStr::new(leaf),
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(probe) => {
+            normalize_scrub_dir(&probe)?;
+            match openat(
+                &parent,
+                OsStr::new(leaf),
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(dir) => clear_open_scrub_dir(&dir),
+                Err(Errno::ENOENT) => Ok(()),
+                Err(Errno::ELOOP | Errno::ENOTDIR) => {
+                    remove_scrub_entry(&parent, OsStr::new(leaf), false)
+                }
+                Err(error) => Err(scrub_io(error)),
+            }
+        }
+        Err(Errno::ENOENT) => Ok(()),
+        Err(Errno::ELOOP | Errno::ENOTDIR) => {
+            remove_scrub_entry(&parent, OsStr::new(leaf), false)
+        }
+        Err(error) => Err(scrub_io(error)),
+    }
+}
+
 impl RoleRuntimeHost {
+    fn scrub_ephemeral_turn_state(&self) -> Result<(), String> {
+        let canonical = fs::canonicalize(&self.rt_root)
+            .map_err(|error| format!("runtime root cannot be resolved for cleanup: {error}"))?;
+        if canonical != self.rt_root {
+            return Err("runtime root changed identity; refusing cleanup".to_owned());
+        }
+        let mut trees = vec!["tmp".to_owned(), "home".to_owned()];
+        match self.program {
+            Program::Dsh => trees.extend(
+                [
+                    "dsh/sessions",
+                    "dsh/spill",
+                    "dsh/storages",
+                    "dsh/attachments",
+                    "dsh/office-kit",
+                    "dsh/logs",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            ),
+            Program::Pi => trees.extend(["pi/sessions".to_owned(), "pi/cache".to_owned()]),
+            Program::Codex => trees.extend(
+                ["codex/sessions", "codex/archived_sessions", "codex/tmp", "codex/log"]
+                    .into_iter()
+                    .map(str::to_owned),
+            ),
+            Program::Opencode => trees.extend(
+                ["xdg/cache", "xdg/data", "xdg/state"]
+                    .into_iter()
+                    .map(str::to_owned),
+            ),
+            Program::Builtin => {}
+        }
+        for tree in trees {
+            clear_scrub_tree(&canonical, &tree)
+                .map_err(|error| format!("runtime cleanup failed for {tree}: {error}"))?;
+        }
+        Ok(())
+    }
+
     fn boot(
         spec: &RoleRuntimeSpec,
         program: Program,
@@ -1513,11 +1728,22 @@ impl RoleRuntimeHost {
 
         let model_secret = credentials::model_key(&spec.credentials, &spec.agent)
             .map_err(|e| format!("model key cannot be read: {e}"))?;
+        let model_proxy = crate::model_proxy::ModelProxy::start_secure(
+            &spec.base_url,
+            Duration::from_secs(spec.timeout_secs.max(30)),
+            crate::model_proxy::IDLE_TIMEOUT,
+            model_secret.clone(),
+            protocol,
+            program == Program::Codex && protocol == Protocol::Responses,
+            spec.tool_profile == "mcp-only",
+        )?;
+        let proxy_secret = Secret::new(model_proxy.proxy_secret().to_owned());
         let redactor = model_secret
             .clone()
-            .with_extra_redactions(credentials::all_secret_values(&spec.credentials));
+            .with_extra_redactions(credentials::all_secret_values(&spec.credentials))
+            .with_extra_redactions([proxy_secret.clone()]);
         let key_file = ro_dir.join("model.key");
-        crate::mode::write_private_nofollow_under(&rt_root, &key_file, model_secret.expose().as_bytes())
+        crate::mode::write_private_nofollow_under(&rt_root, &key_file, proxy_secret.expose().as_bytes())
             .map_err(|e| format!("runtime model key cannot be written: {e}"))?;
         let git_config = ro_dir.join(".gitconfig");
         crate::mode::write_private_nofollow_under(&rt_root, &git_config, b"")
@@ -1625,20 +1851,19 @@ impl RoleRuntimeHost {
             }
         }
 
-        let mut model_proxy = None;
-        let mut model_url = None;
-        let mut model_catalog = None;
-        if program == Program::Codex && protocol == Protocol::Responses {
-            let proxy = crate::model_proxy::ModelProxy::start(
-                &spec.base_url,
-                Duration::from_secs(spec.timeout_secs.max(30)),
-                crate::model_proxy::IDLE_TIMEOUT,
-            )?;
-            model_url = Some(proxy.url());
-            model_proxy = Some(proxy);
-            model_catalog =
-                write_codex_catalog(&ro_dir, &home, &spec.program, &spec.model, spec.vision)?;
-        }
+        let model_url = Some(model_proxy.url());
+        let model_catalog = if program == Program::Codex && protocol == Protocol::Responses {
+            write_codex_catalog(
+                &ro_dir,
+                &home,
+                &spec.program,
+                &spec.model,
+                spec.vision,
+                spec.tool_profile == "mcp-only",
+            )?
+        } else {
+            None
+        };
 
         let mut host = Self {
             spec: spec.clone(),
@@ -1652,7 +1877,7 @@ impl RoleRuntimeHost {
             config,
             workspace,
             install_root,
-            model_secret,
+            proxy_secret,
             key_file,
             git_config,
             skills,
@@ -1665,10 +1890,11 @@ impl RoleRuntimeHost {
             mcp_cookie,
             _mcp_child: mcp_child,
             _git_proxy: git_proxy,
-            _model_proxy: model_proxy,
+            _model_proxy: Some(model_proxy),
             model_url,
             model_catalog,
             driver: None,
+            exit_after_turn: false,
         };
         host.ensure_driver()?;
         Ok(host)
@@ -1721,6 +1947,19 @@ impl RoleRuntimeHost {
                 return;
             }
         };
+        if let Err(error) = self.scrub_ephemeral_turn_state() {
+            self.recycle_driver();
+            self.exit_after_turn = true;
+            let _ = send_frame(
+                stream,
+                &RuntimeFrame::Error {
+                    message: self.redactor.redact(&format!(
+                        "pre-turn runtime cleanup failed; turn aborted: {error}"
+                    )),
+                },
+            );
+            return;
+        }
         // Point the persistent MCP bridge at this exact validated run's ledger/counter
         // using ONLY the immutable `self.spec.permissions` booted by the Engine.
         if let Some(state_dir) = self.mcp_state.as_deref() {
@@ -1756,6 +1995,21 @@ impl RoleRuntimeHost {
             }
             None => Err("resident harness driver unavailable".to_owned()),
         };
+        if result.is_err() {
+            self.recycle_driver();
+        }
+        if let Err(error) = self.scrub_ephemeral_turn_state() {
+            self.recycle_driver();
+            self.exit_after_turn = true;
+            let _ = send_frame(
+                stream,
+                &RuntimeFrame::Stderr {
+                    line: self.redactor.redact(&format!(
+                        "post-turn runtime cleanup failed; runtime will be replaced: {error}"
+                    )),
+                },
+            );
+        }
         match result {
             Ok(outcome) => {
                 let _ = send_frame(
@@ -1767,9 +2021,6 @@ impl RoleRuntimeHost {
                 );
             }
             Err(e) => {
-                // Always recycle the resident process after any error/timeout/disconnect
-                // so zero dirty or in-flight state can survive into the next wakeup.
-                self.recycle_driver();
                 let _ = send_frame(
                     stream,
                     &RuntimeFrame::Error {
@@ -1819,6 +2070,7 @@ impl RoleRuntimeHost {
             &spec_file,
             &json!({
                 "workspace": self.workspace.display().to_string(),
+                "workspace_read_only": self.spec.workspace_read_only,
                 "program": program_path.display().to_string(),
                 "args": args,
                 "read": read_paths,
@@ -1844,6 +2096,9 @@ impl RoleRuntimeHost {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GEWU_AGENT", &self.spec.agent)
             .env("GEWU_WORKSPACE", &self.workspace);
+        if self.spec.workspace_read_only {
+            cmd.env("GIT_OPTIONAL_LOCKS", "0");
+        }
         for (k, v) in &self.external_env {
             crate::engine::settings::validate_external_env_key(k)?;
             cmd.env(k, v);
@@ -2148,6 +2403,73 @@ pub(crate) fn dsh_model_input_yaml(vision: bool) -> &'static str {
     if vision { "['text', 'image']" } else { "['text']" }
 }
 
+pub(crate) fn codex_mcp_only_feature_flags(mcp_only: bool) -> &'static str {
+    if mcp_only {
+        "shell_tool = false\nunified_exec = false\nview_image = false\n"
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn apply_opencode_tool_policy(
+    config: &mut Value,
+    mcp_only: bool,
+    role_servers: &[ExternalMcpServer],
+) {
+    if !mcp_only {
+        return;
+    }
+    config["permission"] = json!({
+        "bash": "deny",
+        "edit": "deny",
+        "write": "deny",
+        "webfetch": "deny",
+        "question": "deny"
+    });
+    let mut tools = json!({"*": false, "gewu_forgejo_*": true});
+    for server in role_servers {
+        tools[format!("{}_*", server.name)] = Value::Bool(true);
+    }
+    config["tools"] = tools;
+    if let Some(servers) = config.get_mut("mcp").and_then(Value::as_object_mut) {
+        for server in servers.values_mut() {
+            server["codemode"] = Value::Bool(false);
+        }
+    }
+}
+
+pub(crate) fn dsh_hardening_overlay(mcp_only: bool) -> String {
+    let mut overlay = String::new();
+    for plugin in [
+        "session-persistence-jsonl",
+        "session-projection-cache",
+        "session-checkpoint-policy",
+    ] {
+        overlay.push_str(&format!("- id: {plugin}\n  disabled: true\n"));
+    }
+    if mcp_only {
+        for plugin in [
+            "tool-bash",
+            "tool-pwsh",
+            "tool-jobs",
+            "tool-fs",
+            "tool-fs-search",
+            "tool-working-directory",
+            "tool-workflow",
+            "tool-office",
+            "tool-web",
+            "tool-subagent",
+            "tool-subagent-fork",
+            "tool-subagent-control",
+            "tool-agent-team",
+            "agent-team",
+        ] {
+            overlay.push_str(&format!("- id: {plugin}\n  disabled: true\n"));
+        }
+    }
+    overlay
+}
+
 /// Shared JSON `input_modalities` array for Codex `model-catalog.json`.
 pub(crate) fn codex_input_modalities(vision: bool) -> Value {
     if vision {
@@ -2449,7 +2771,7 @@ impl DshSdkDriver {
             "- id: agent-default-model\n  config:\n    provider: gewu\n    model: {}\n- id: llm-pi-ai\n  config:\n    providers:\n      gewu:\n        apiKeyEnv: GEWU_NATIVE_KEY\n        api: {}\n        baseURL: {}\n        timeoutMs: {}\n        streamIdleTimeoutMs: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 2\n          backoff:\n            initialDelayMs: {}\n            maxDelayMs: {}\n        models:\n          - id: {}\n            input: {}\n{}- id: session-title-llm\n  disabled: true\n- id: tool-ask-user\n  disabled: true\n- id: user-questions\n  disabled: true\n- id: present\n  disabled: true\n- id: tool-schedule\n  disabled: true\n- id: schedule\n  disabled: true\n- id: tool-plugin-manager\n  disabled: true\n",
             yaml_esc(&host.spec.model),
             yaml_esc(api),
-            yaml_esc(&host.spec.base_url),
+            yaml_esc(host.model_url.as_deref().unwrap_or(&host.spec.base_url)),
             request_ms,
             request_ms,
             retry_delay_ms,
@@ -2457,6 +2779,10 @@ impl DshSdkDriver {
             yaml_esc(&host.spec.model),
             dsh_input,
             attachment_overlay,
+        );
+        overlay.insert_str(
+            0,
+            &dsh_hardening_overlay(host.spec.tool_profile == "mcp-only"),
         );
         if let Some(socket) = host.mcp_socket.as_ref() {
             let exe_str = host.exe.display().to_string();
@@ -2519,14 +2845,14 @@ impl DshSdkDriver {
             yaml_esc(&bridge_nonce_path.display().to_string()),
         ));
         // Write overlay.yml into Landlock read-only `ro_dir` (never harness-writable `dir`)
-        // and read the model key strictly from supervisor memory (never back from disk).
+        // and read the per-boot proxy token strictly from supervisor memory.
         let overlay_path = host.ro_dir.join("dsh-overlay.yml");
         crate::mode::write_private_nofollow_under(&host.rt_root, &overlay_path, overlay.as_bytes())
             .map_err(|e| format!("DSH overlay.yml cannot be written: {e}"))?;
         crate::mode::write_private_nofollow_under(
             &host.rt_root,
             dir.join(".env"),
-            format!("GEWU_NATIVE_KEY={}\n", host.model_secret.expose().trim_end()).as_bytes(),
+            format!("GEWU_NATIVE_KEY={}\n", host.proxy_secret.expose().trim_end()).as_bytes(),
         )
         .map_err(|e| format!("DSH .env cannot be written: {e}"))?;
         for skill in &host.skills {
@@ -2542,7 +2868,15 @@ impl DshSdkDriver {
         ];
         let envs = vec![
             ("DSH_HOME".to_owned(), dir.display().to_string()),
-            ("DSH_PERMISSION_MODE".to_owned(), "workspace-write".to_owned()),
+            (
+                "DSH_PERMISSION_MODE".to_owned(),
+                if host.spec.workspace_read_only {
+                    "read-only"
+                } else {
+                    "workspace-write"
+                }
+                .to_owned(),
+            ),
         ];
         let mut cmd =
             host.base_confined_command("dsh-sdk.json", &host.spec.program, &args, &envs, &[&dir])?;
@@ -3055,7 +3389,7 @@ impl PiRpcDriver {
             &json!({
                 "providers": {
                     "gewu": {
-                        "baseUrl": host.spec.base_url,
+                        "baseUrl": host.model_url.as_deref().unwrap_or(&host.spec.base_url),
                         "api": api,
                         "apiKey": format!("!{} --print-native-key {}", host.exe.display(), host.key_file.display()),
                         "models": [{"id": host.spec.model, "name": host.spec.model, "input": pi_input}]
@@ -3108,6 +3442,9 @@ impl PiRpcDriver {
             "--model".to_owned(),
             host.spec.model.clone(),
         ];
+        if host.spec.tool_profile == "mcp-only" {
+            args.push("--no-builtin-tools".to_owned());
+        }
         let skills_dir = host.ro_dir.join("pi-skills");
         for skill in &host.skills {
             if let Some(name) = skill.file_name() {
@@ -3461,6 +3798,8 @@ impl CodexAppServerDriver {
             .map_err(|e| format!("{} cannot be created: {e}", dir.display()))?;
         let sandbox = if host.spec.codex_sandbox == "full-access" {
             "danger-full-access".to_owned()
+        } else if host.spec.workspace_read_only {
+            "read-only".to_owned()
         } else {
             "workspace-write".to_owned()
         };
@@ -3472,10 +3811,11 @@ impl CodexAppServerDriver {
             .map(|p| format!("model_catalog_json = {}\n", toml_esc(&p.display().to_string())))
             .unwrap_or_default();
         let mut config = format!(
-            "{}model = {}\nmodel_provider = \"gewu\"\napproval_policy = \"never\"\nsandbox_mode = {}\nweb_search = \"disabled\"\n\n[sandbox_workspace_write]\nnetwork_access = true\n\n[features]\nplugins = false\nrecommended_plugins = false\nmulti_agent = false\ntool_call_mcp_elicitation = false\n\n[model_providers.gewu]\nname = \"gewu\"\nbase_url = {}\nwire_api = \"responses\"\nrequest_max_retries = 2\nstream_max_retries = 2\nstream_idle_timeout_ms = {}\n\n[model_providers.gewu.auth]\ncommand = {}\nargs = [\"--print-native-key\", {}]\n",
+            "{}model = {}\nmodel_provider = \"gewu\"\napproval_policy = \"never\"\nsandbox_mode = {}\nweb_search = \"disabled\"\n\n[sandbox_workspace_write]\nnetwork_access = true\n\n[features]\n{}plugins = false\nrecommended_plugins = false\nmulti_agent = false\ntool_call_mcp_elicitation = false\n\n[model_providers.gewu]\nname = \"gewu\"\nbase_url = {}\nwire_api = \"responses\"\nrequest_max_retries = 2\nstream_max_retries = 2\nstream_idle_timeout_ms = {}\n\n[model_providers.gewu.auth]\ncommand = {}\nargs = [\"--print-native-key\", {}]\n",
             catalog,
             toml_esc(&host.spec.model),
             toml_esc(&sandbox),
+            codex_mcp_only_feature_flags(host.spec.tool_profile == "mcp-only"),
             toml_esc(base_url),
             request_ms,
             toml_esc(&host.exe.display().to_string()),
@@ -4097,6 +4437,7 @@ struct OpencodeServeDriver {
     external_env: BTreeMap<String, String>,
     external_secrets: BTreeMap<String, Secret>,
     model: String,
+    workspace_read_only: bool,
 }
 
 impl OpencodeServeDriver {
@@ -4145,7 +4486,7 @@ impl OpencodeServeDriver {
                     "npm": npm,
                     "name": "gewu",
                     "options": {
-                        "baseURL": host.spec.base_url,
+                        "baseURL": host.model_url.as_deref().unwrap_or(&host.spec.base_url),
                         "apiKey": format!("{{file:{}}}", host.key_file.display()),
                         "timeout": req_ms,
                         "maxRetries": 2
@@ -4171,6 +4512,11 @@ impl OpencodeServeDriver {
         if !mcp_map.is_empty() {
             oc_cfg["mcp"] = Value::Object(mcp_map);
         }
+        apply_opencode_tool_policy(
+            &mut oc_cfg,
+            host.spec.tool_profile == "mcp-only",
+            &host.role_mcp_servers,
+        );
         write_json_under(&host.rt_root, &cfg.join("opencode.json"), &oc_cfg)?;
         for skill in &host.skills {
             if let Some(name) = skill.file_name() {
@@ -4267,7 +4613,7 @@ impl OpencodeServeDriver {
             let body = json!({"config": {
                 "type": "local",
                 "command": mcp_cmd,
-                "codemode": true,
+                "codemode": host.spec.tool_profile != "mcp-only",
                 "timeout": {"startup": 20000, "catalog": 20000, "execution": 120000}
             }});
             let _ = http
@@ -4304,6 +4650,7 @@ impl OpencodeServeDriver {
             external_env: host.external_env.clone(),
             external_secrets: host.external_secrets.clone(),
             model: host.spec.model.clone(),
+            workspace_read_only: host.spec.workspace_read_only,
         })
     }
 }
@@ -4391,6 +4738,7 @@ impl ResidentDriver for OpencodeServeDriver {
             &spec_file,
             &json!({
                 "workspace": self.workspace.display().to_string(),
+                "workspace_read_only": self.workspace_read_only,
                 "program": self.program.display().to_string(),
                 "args": args,
                 "read": read_paths,
@@ -4422,6 +4770,9 @@ impl ResidentDriver for OpencodeServeDriver {
             .env("GIT_CONFIG_GLOBAL", &self.git_config)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("OPENCODE_PASSWORD", &self.password);
+        if self.workspace_read_only {
+            cmd.env("GIT_OPTIONAL_LOCKS", "0");
+        }
         for (k, v) in &self.external_env {
             crate::engine::settings::validate_external_env_key(k)?;
             cmd.env(k, v);
@@ -4630,13 +4981,13 @@ impl ResidentDriver for OpencodeServeDriver {
             std::thread::sleep(Duration::from_millis(20));
         };
 
-        // Best-effort cleanup of the ephemeral session on the resident OpenCode server.
         if let Some(sid) = session_id {
             let _ = http
                 .delete(format!("{}/api/session/{sid}", self.url))
                 .header("Authorization", &self.auth)
                 .call();
         }
+        self.shutdown();
         Ok(RuntimeTurnOutcome {
             exit_code: if was_interrupted { 0 } else { exit_code },
             interrupted: was_interrupted,
@@ -4701,6 +5052,7 @@ fn write_codex_catalog(
     program: &Path,
     model: &str,
     vision: bool,
+    mcp_only: bool,
 ) -> Result<Option<PathBuf>, String> {
     let codex_home = native_root.join("codex");
     fs::create_dir_all(&codex_home)
@@ -4746,8 +5098,18 @@ fn write_codex_catalog(
         ("visibility", json!("list")),
         ("supported_in_api", json!(true)),
         ("priority", json!(1)),
-        ("apply_patch_tool_type", json!("freeform")),
-        ("shell_type", json!("unified_exec")),
+        (
+            "apply_patch_tool_type",
+            if mcp_only { Value::Null } else { json!("freeform") },
+        ),
+        (
+            "shell_type",
+            if mcp_only {
+                Value::Null
+            } else {
+                json!("unified_exec")
+            },
+        ),
         ("web_search_tool_type", json!("text")),
         ("supports_search_tool", json!(false)),
         ("use_responses_lite", json!(false)),
@@ -4903,6 +5265,35 @@ mod tests {
     }
 
     #[test]
+    fn scrub_tree_removes_locked_children_without_following_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = crate::test_support::scratch_root("rt-scrub-nofollow");
+        let root = fs::canonicalize(&root).expect("canonical root");
+        let outside = root.join("outside");
+        let tmp = root.join("tmp");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::create_dir_all(tmp.join("locked/child")).expect("locked tree");
+        fs::write(outside.join("canary"), "untouched").expect("canary");
+        fs::write(tmp.join("locked/child/marker"), "old").expect("marker");
+        symlink(&outside, tmp.join("escape")).expect("symlink");
+        fs::set_permissions(tmp.join("locked/child"), fs::Permissions::from_mode(0o000))
+            .expect("chmod child");
+        fs::set_permissions(tmp.join("locked"), fs::Permissions::from_mode(0o500))
+            .expect("chmod parent");
+        clear_scrub_tree(&root, "tmp").expect("scrub");
+        assert_eq!(fs::read_to_string(outside.join("canary")).expect("canary"), "untouched");
+        assert_eq!(fs::read_dir(&tmp).expect("tmp").count(), 0);
+
+        let dsh = root.join("dsh");
+        fs::create_dir_all(&dsh).expect("dsh");
+        symlink(&outside, dsh.join("sessions")).expect("sessions symlink");
+        clear_scrub_tree(&root, "dsh/sessions").expect("scrub top symlink");
+        assert!(!dsh.join("sessions").exists());
+        assert_eq!(fs::read_to_string(outside.join("canary")).expect("canary"), "untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fingerprint_changes_when_permissions_or_role_env_change() {
         let base_perm = RolePermissions::default();
         let review_perm = RolePermissions {
@@ -4919,6 +5310,8 @@ mod tests {
             Protocol::ChatCompletions,
             "http://127.0.0.1:1/v1",
             "m1",
+            false,
+            "",
             false,
             "",
             &base_perm,
@@ -4938,6 +5331,8 @@ mod tests {
             "m1",
             false,
             "",
+            false,
+            "",
             &review_perm,
             &empty_env,
             &empty_sec,
@@ -4955,6 +5350,46 @@ mod tests {
             "m1",
             true,
             "",
+            false,
+            "",
+            &base_perm,
+            &empty_env,
+            &empty_sec,
+            Path::new("/nonexistent"),
+            None,
+            None,
+        );
+        let d = compute_fingerprint(
+            "coder",
+            Program::Dsh,
+            "0.2.2-rc.5",
+            Path::new("/bin/dsh"),
+            Protocol::ChatCompletions,
+            "http://127.0.0.1:1/v1",
+            "m1",
+            false,
+            "",
+            true,
+            "",
+            &base_perm,
+            &empty_env,
+            &empty_sec,
+            Path::new("/nonexistent"),
+            None,
+            None,
+        );
+        let e = compute_fingerprint(
+            "coder",
+            Program::Dsh,
+            "0.2.2-rc.5",
+            Path::new("/bin/dsh"),
+            Protocol::ChatCompletions,
+            "http://127.0.0.1:1/v1",
+            "m1",
+            false,
+            "",
+            false,
+            "mcp-only",
             &base_perm,
             &empty_env,
             &empty_sec,
@@ -4964,6 +5399,8 @@ mod tests {
         );
         assert_ne!(a, b);
         assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_ne!(a, e);
     }
 
     #[test]

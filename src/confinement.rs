@@ -72,6 +72,8 @@ pub const ENV_METHOD: &str = "GEWU_CONFINE_METHOD";
 pub const ENV_COMMAND: &str = "GEWU_CONFINE_COMMAND";
 /// The workspace the shell is rooted in.
 pub const ENV_WORKSPACE: &str = "GEWU_CONFINE_WORKSPACE";
+/// Whether the confined workspace is mounted and granted read-only.
+pub const ENV_WORKSPACE_READ_ONLY: &str = "GEWU_CONFINE_WORKSPACE_RO";
 /// The colon-separated paths that must not be visible.
 pub const ENV_HIDE: &str = "GEWU_CONFINE_HIDE";
 /// This run's private root (its empty `home` and its own `tmp`).
@@ -897,6 +899,7 @@ pub fn create_stage(hide: &[PathBuf], run_id: &str) -> Result<PathBuf, String> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NamespacePlan<'a> {
     pub(crate) workspace: &'a Path,
+    pub(crate) workspace_read_only: bool,
     pub(crate) hide: &'a [PathBuf],
     pub(crate) root: &'a Path,
     pub(crate) stage: &'a Path,
@@ -910,6 +913,8 @@ pub(crate) struct NamespacePlan<'a> {
 #[serde(deny_unknown_fields)]
 struct ConfinedProgramSpec {
     workspace: PathBuf,
+    #[serde(default)]
+    workspace_read_only: bool,
     program: PathBuf,
     #[serde(default)]
     args: Vec<String>,
@@ -1140,6 +1145,14 @@ fn open_landlock_read_nofollow(
 /// Every user/supervisor writable path (`workspace`, `TMPDIR`, `HOME`, `spec.write`)
 /// and every `spec.read` path is opened component-by-component with `O_NOFOLLOW` so
 /// no symlink inside an agent-writable tree can ever redirect a Landlock grant.
+fn workspace_write_grant_conflicts(
+    workspace_read_only: bool,
+    workspace: &Path,
+    candidate: &Path,
+) -> bool {
+    workspace_read_only && workspace.starts_with(candidate)
+}
+
 fn exec_landlock_program(
     workspace: &Path,
     spec: &ConfinedProgramSpec,
@@ -1182,13 +1195,16 @@ fn exec_landlock_program(
     let ws_fd = open_landlock_dir_nofollow(workspace, "workspace", false)?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "workspace directory is missing")
     })?;
+    let workspace_access = if spec.workspace_read_only { read } else { all };
     ruleset = ruleset
-        .add_rule(PathBeneath::new(ws_fd, all))
+        .add_rule(PathBeneath::new(ws_fd, workspace_access))
         .map_err(|error| io::Error::other(format!("workspace Landlock rule failed: {error}")))?;
 
     if let Some(temp) = std::env::var_os("TMPDIR") {
         let temp_path = PathBuf::from(temp);
-        if let Some(fd) = open_landlock_dir_nofollow(&temp_path, "TMPDIR", true)? {
+        if workspace_write_grant_conflicts(spec.workspace_read_only, workspace, &temp_path) {
+            // Do not let a writable ancestor override the read-only workspace grant.
+        } else if let Some(fd) = open_landlock_dir_nofollow(&temp_path, "TMPDIR", true)? {
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, all))
                 .map_err(|error| {
@@ -1198,7 +1214,9 @@ fn exec_landlock_program(
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home_path = PathBuf::from(home);
-        if let Some(fd) = open_landlock_dir_nofollow(&home_path, "HOME", true)? {
+        if workspace_write_grant_conflicts(spec.workspace_read_only, workspace, &home_path) {
+            // Do not let a writable ancestor override the read-only workspace grant.
+        } else if let Some(fd) = open_landlock_dir_nofollow(&home_path, "HOME", true)? {
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, all))
                 .map_err(|error| {
@@ -1207,6 +1225,12 @@ fn exec_landlock_program(
         }
     }
     for path in &spec.write {
+        if workspace_write_grant_conflicts(spec.workspace_read_only, workspace, path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a writable native path contains the read-only workspace",
+            ));
+        }
         if let Some(fd) = open_landlock_dir_nofollow(path, "spec.write", true)? {
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, all))
@@ -1309,6 +1333,7 @@ pub fn run_confined_shell() -> i32 {
         };
         Some(NamespacePlan {
             workspace: &workspace,
+            workspace_read_only: std::env::var_os(ENV_WORKSPACE_READ_ONLY).is_some(),
             hide: &namespace_hide,
             root,
             stage,
@@ -1388,13 +1413,17 @@ fn exec_landlock(workspace: &Path, command: &str) -> io::Result<std::convert::In
     let ws_fd = open_landlock_dir_nofollow(workspace, "workspace", false)?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "workspace directory is missing")
     })?;
+    let workspace_read_only = std::env::var_os(ENV_WORKSPACE_READ_ONLY).is_some();
+    let workspace_access = if workspace_read_only { read } else { all };
     ruleset = ruleset
-        .add_rule(PathBeneath::new(ws_fd, all))
+        .add_rule(PathBeneath::new(ws_fd, workspace_access))
         .map_err(|error| io::Error::other(format!("workspace Landlock rule failed: {error}")))?;
 
     if let Some(temp) = std::env::var_os("TMPDIR") {
         let temp_path = PathBuf::from(temp);
-        if let Some(fd) = open_landlock_dir_nofollow(&temp_path, "TMPDIR", true)? {
+        if workspace_write_grant_conflicts(workspace_read_only, workspace, &temp_path) {
+            // Do not let a writable ancestor override the read-only workspace grant.
+        } else if let Some(fd) = open_landlock_dir_nofollow(&temp_path, "TMPDIR", true)? {
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, all))
                 .map_err(|error| {
@@ -1404,7 +1433,9 @@ fn exec_landlock(workspace: &Path, command: &str) -> io::Result<std::convert::In
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home_path = PathBuf::from(home);
-        if let Some(fd) = open_landlock_dir_nofollow(&home_path, "HOME", true)? {
+        if workspace_write_grant_conflicts(workspace_read_only, workspace, &home_path) {
+            // Do not let a writable ancestor override the read-only workspace grant.
+        } else if let Some(fd) = open_landlock_dir_nofollow(&home_path, "HOME", true)? {
             ruleset = ruleset
                 .add_rule(PathBeneath::new(fd, all))
                 .map_err(|error| {
@@ -1451,7 +1482,11 @@ fn hidden_by_namespace(path: &Path, hide: &[PathBuf], temp: &Path) -> bool {
 fn bwrap_args(plan: &NamespacePlan<'_>, command: &str) -> Vec<String> {
     let mut args: Vec<String> = vec!["--dev-bind".to_owned(), "/".to_owned(), "/".to_owned()];
     args.extend([
-        "--bind".to_owned(),
+        if plan.workspace_read_only {
+            "--ro-bind".to_owned()
+        } else {
+            "--bind".to_owned()
+        },
         plan.workspace.display().to_string(),
         plan.stage.join("workspace").display().to_string(),
     ]);
@@ -1489,7 +1524,11 @@ fn bwrap_args(plan: &NamespacePlan<'_>, command: &str) -> Vec<String> {
     args.extend([
         "--dir".to_owned(),
         plan.workspace.display().to_string(),
-        "--bind".to_owned(),
+        if plan.workspace_read_only {
+            "--ro-bind".to_owned()
+        } else {
+            "--bind".to_owned()
+        },
         plan.stage.join("workspace").display().to_string(),
         plan.workspace.display().to_string(),
     ]);
@@ -1508,6 +1547,9 @@ fn bwrap_args(plan: &NamespacePlan<'_>, command: &str) -> Vec<String> {
                 exe.display().to_string(),
             ]);
         }
+    }
+    if plan.workspace_read_only {
+        args.extend(["--tmpfs".to_owned(), plan.stage.display().to_string()]);
     }
     args.extend([
         "--chdir".to_owned(),
@@ -1563,6 +1605,12 @@ fn unshare_script(plan: &NamespacePlan<'_>) -> String {
         quote(&plan.workspace.display().to_string()),
         quote(&stage_workspace.display().to_string())
     ));
+    if plan.workspace_read_only {
+        script.push_str(&format!(
+            "mount -o remount,ro,bind {}\n",
+            quote(&stage_workspace.display().to_string())
+        ));
+    }
     script.push_str(&format!(
         "mount --bind {} {}\n",
         quote(&plan.root.display().to_string()),
@@ -1616,6 +1664,12 @@ fn unshare_script(plan: &NamespacePlan<'_>) -> String {
         quote(&stage_workspace.display().to_string()),
         quote(&plan.workspace.display().to_string())
     ));
+    if plan.workspace_read_only {
+        script.push_str(&format!(
+            "mount -o remount,ro,bind {}\n",
+            quote(&plan.workspace.display().to_string())
+        ));
+    }
     if let Some(exe) = plan.exe {
         if hidden_by_namespace(exe, plan.hide, plan.temp) {
             if let Some(parent) = exe.parent() {
@@ -1634,6 +1688,12 @@ fn unshare_script(plan: &NamespacePlan<'_>) -> String {
                 quote(&exe.display().to_string())
             ));
         }
+    }
+    if plan.workspace_read_only {
+        script.push_str(&format!(
+            "mount -t tmpfs tmpfs {}\n",
+            quote(&plan.stage.display().to_string())
+        ));
     }
     script.push_str(&format!(
         "cd {}\nexec {} -c \"$GEWU_CONFINE_COMMAND\"\n",
@@ -1962,6 +2022,7 @@ mod tests {
     fn plan<'a>(fixture: &'a Fixture, temp: &'a Path, exe: Option<&'a Path>) -> NamespacePlan<'a> {
         NamespacePlan {
             workspace: &fixture.workspace,
+            workspace_read_only: false,
             hide: &fixture.hide,
             root: &fixture.run_root,
             stage: &fixture.stage,
@@ -2072,6 +2133,7 @@ mod tests {
         let engine_temp = PathBuf::from("synthetic-engine-tmp");
         let script = unshare_script(&NamespacePlan {
             workspace: &fixture.workspace,
+            workspace_read_only: false,
             hide: &fixture.hide,
             root: &fixture.run_root,
             stage: &fixture.stage,
@@ -2173,6 +2235,32 @@ mod tests {
     }
 
     #[test]
+    fn read_only_namespaces_protect_the_staging_workspace_and_hide_the_stage() {
+        let fixture = fixture("confinement-read-only-stage");
+        let mut namespace = plan(&fixture, &fixture.temp, Some(&fixture.exe));
+        namespace.workspace_read_only = true;
+        let text = bwrap_args(&namespace, "true").join(" ");
+        assert!(text.contains(&format!(
+            "--ro-bind {} {}",
+            fixture.workspace.display(),
+            fixture.stage.join("workspace").display()
+        )));
+        assert!(text.contains(&format!("--tmpfs {}", fixture.stage.display())));
+
+        let script = unshare_script(&namespace);
+        assert!(script.contains(&format!(
+            "mount -o remount,ro,bind {}",
+            quote(&fixture.stage.join("workspace").display().to_string())
+        )));
+        let final_stage = script
+            .rfind(&format!("mount -t tmpfs tmpfs {}", quote(&fixture.stage.display().to_string())))
+            .expect("final stage overmount");
+        let last_bind = script.rfind("mount --bind").expect("last bind");
+        assert!(final_stage > last_bind, "stage hidden before bind-backs completed: {script}");
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[test]
     fn both_namespaces_keep_the_askpass_binary_after_the_hides() {
         let fixture = fixture("confinement-askpass");
         let namespace = plan(&fixture, &fixture.temp, Some(&fixture.exe));
@@ -2206,6 +2294,7 @@ mod tests {
         hide.push(nested.clone());
         let namespace = NamespacePlan {
             workspace: &fixture.workspace,
+            workspace_read_only: false,
             hide: &hide,
             root: &fixture.run_root,
             stage: &fixture.stage,
@@ -2388,6 +2477,7 @@ mod tests {
         let args = bwrap_args(
             &NamespacePlan {
                 workspace: &workspace,
+                workspace_read_only: false,
                 hide: &resolved,
                 root: &root,
                 stage: &stage,

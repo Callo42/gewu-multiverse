@@ -20,6 +20,25 @@ requires a post-wake `NoWork` round before auto-parking); `--configure` applies 
 state without taking `engine.lock`; `--install-forgejo` runs the installer and exits;
 `--run-agent` is one agent run without a board.
 
+### Restart and anti-spin policy
+
+Failure backoff is independent of session duration: `Failed`, `TimedOut` and `Refused`
+always advance 10, 20, 40, 80, 160 and 300 seconds, then remain capped at 300 seconds.
+A run lasting 60 seconds does not reset that sequence. Forgejo's separate healthy
+process-uptime reset is unchanged.
+
+Autonomous successes use canonical run facts, populated from built-in records and
+native MCP ledgers, to distinguish forward progress from repetition. Verified Git
+pushes, opened/updated pull requests and accepted non-comment Forgejo mutations reset
+stagnation; APPROVE/REQUEST_CHANGES reviews count, while COMMENT reviews do not.
+The first non-forward autonomous success keeps the normal 5-second restart cadence,
+and subsequent consecutive non-forward repeats delay 30, 60, 120 and 300 seconds,
+including alternating comment targets and comment/COMMENT-review alternation. Event-mode roles
+park after the third consecutive non-forward run. Nine or more autonomous runs without
+`NoWork` or an external wake also enter a 30/60/120/300-second cooldown. `NoWork`,
+manual Start/Stop, matching webhooks and operator steering clear all three per-role
+streak counters immediately.
+
 ## One Forgejo, installed once
 
 The pinned release is Forgejo 17.0.0 for Linux amd64, SHA-256
@@ -486,14 +505,14 @@ on every tick, so the agent starts by itself as soon as the cause is removed.
 When a run ends, for **any** reason — success, a non-zero exit, a timeout, a crash —
 and the agent is still started, the next one is scheduled:
 
-- succeeded, or ran at least 60 s: **5 s**, and the quick-failure streak resets;
-- a successful run that found no work: the documented **20 s** watch interval, and the
-  quick-failure streak resets too (a no-work success is not a failure);
-- a warned run: the same **20 s** watch interval. A warning is not a verified success,
-  so it never takes the five-second success loop that replayed a deterministic write
-  every few seconds;
-- otherwise: **10 s**, doubling with each consecutive quick failure, capped at
-  **5 min** (10, 20, 40, 80, 160, 300, 300 …).
+- a successful run making distinct forward progress: **5 s**, with the failure streak
+  reset; stagnant and autonomous-burst exceptions follow the anti-spin policy above;
+- a successful run that found no work: the configured watch interval (20 s by default),
+  with failure and spin streaks reset;
+- a warned run: the same configured watch interval. A warning is not a verified success,
+  so it never takes the five-second success loop;
+- failed, timed out or refused, regardless of duration: **10 s**, doubling on each
+  consecutive failure and capped at **5 min** (10, 20, 40, 80, 160, 300, 300 …).
 
 `Stop` sends the existing polite `SIGTERM` to the run's process group; after the grace
 the engine sends `SIGKILL`. It clears any scheduled run, so nothing new starts. A run

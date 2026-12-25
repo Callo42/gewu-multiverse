@@ -73,7 +73,7 @@ pub const RESTART_DELAY: Duration = Duration::from_secs(5);
 /// and waits the fixed, documented 20 s rather than entering the doubling back-off.
 pub const NO_WORK_DELAY: Duration = Duration::from_secs(20);
 
-/// A session shorter than this is a quick failure.
+/// Healthy server uptime before its independent restart streak resets.
 pub const LONG_SESSION: Duration = Duration::from_secs(60);
 
 /// The first quick-failure delay.
@@ -81,6 +81,8 @@ pub const QUICK_FAILURE_DELAY: Duration = Duration::from_secs(10);
 
 /// The largest quick-failure delay.
 pub const MAX_RESTART_DELAY: Duration = Duration::from_secs(300);
+
+pub const MAX_CONSECUTIVE_AUTONOMOUS_RUNS: u32 = 8;
 
 /// The restart back-off for the Forgejo child.
 pub const FORGEJO_RESTART_BASE: Duration = Duration::from_secs(3);
@@ -104,7 +106,7 @@ pub const TERMS_VERSION: u32 = 2;
 ///
 /// It stays inside what the product can observe and does not promise perfect shell
 /// interpretation or unconditional containment of detached processes.
-pub const WHATS_NEW: &str = "role-defined teams with per-role HarnessRuntime, agile mid-run steering, and opt-in multimodal image input (vision) across DSH, Pi, Codex, and OpenCode with TUI toggle and live 32x32 PNG vision probe — existing v0.1.x configs stay compatible";
+pub const WHATS_NEW: &str = "v0.3.3 hardening: cross-turn runtime isolation, universal zero-key model proxying, read-only workspaces, MCP-only tool profiles, and anti-spin-loop backoff — existing v0.1.x configs stay compatible";
 
 /// The terms the first-run screen shows, one short item each. They are the product's
 /// fixed words, in the first-time reader's language.
@@ -675,6 +677,8 @@ struct AgentRuntime {
     last_webhook_wake_at: Option<Instant>,
     last_end: Option<SessionEnd>,
     quick_failures: u32,
+    stagnant_streak: u32,
+    autonomous_streak: u32,
     provision_inflight: bool,
     provision_retry_at: Option<Instant>,
     removal_pending: bool,
@@ -1147,6 +1151,8 @@ impl AgentRuntime {
             last_webhook_wake_at: None,
             last_end: None,
             quick_failures: 0,
+            stagnant_streak: 0,
+            autonomous_streak: 0,
             provision_inflight: false,
             provision_retry_at: None,
             removal_pending: false,
@@ -1327,6 +1333,43 @@ fn backoff_for_quick_failure(failures: u32) -> Duration {
     QUICK_FAILURE_DELAY
         .saturating_mul(factor as u32)
         .min(MAX_RESTART_DELAY)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkProgress {
+    pub(crate) forward: bool,
+}
+
+pub(crate) fn work_progress_signature(run_dir: &Path) -> WorkProgress {
+    let facts = run::read_facts(run_dir).unwrap_or_default();
+    let forward = facts.push.is_some() || !facts.pulls.is_empty() || facts.state_mutations > 0;
+    WorkProgress { forward }
+}
+
+fn reset_spin_guard(agent: &mut AgentRuntime) {
+    agent.stagnant_streak = 0;
+    agent.autonomous_streak = 0;
+}
+
+fn autonomous_backoff(streak: u32) -> Duration {
+    let seconds = match streak.saturating_sub(MAX_CONSECUTIVE_AUTONOMOUS_RUNS + 1) {
+        0 => 30,
+        1 => 60,
+        2 => 120,
+        _ => 300,
+    };
+    Duration::from_secs(seconds).min(MAX_RESTART_DELAY)
+}
+
+fn stagnant_backoff(streak: u32, wake_interval_secs: u64) -> Duration {
+    let seconds = match streak.saturating_sub(2) {
+        0 => 30,
+        1 => 60,
+        2 => 120,
+        _ => 300,
+    };
+    let ceiling = MAX_RESTART_DELAY.max(Duration::from_secs(wake_interval_secs));
+    Duration::from_secs(seconds).min(ceiling)
 }
 
 /// One piece of slow work to run outside the state lock.
@@ -1611,6 +1654,7 @@ impl Inner {
                 let perms = saved.effective_permissions();
                 if crate::webhook::event_matches_role(&ev, &login, &perms, &ctx) {
                     let agent = &mut self.agents[index];
+                    reset_spin_guard(agent);
                     // Bounded sliding-window rate limit prevents cross-role ping-pong storms.
                     while let Some(oldest) = agent.webhook_wake_times.front().copied() {
                         if now.saturating_duration_since(oldest) >= WEBHOOK_WINDOW {
@@ -1798,7 +1842,7 @@ impl Inner {
         {
             self.note(format!("the deadline stop cannot be recorded: {error}"));
         }
-        if let Some((mut end, started, run_dir, pid, stop_wins, progress, first_ending)) = ended {
+        if let Some((mut end, _started, run_dir, pid, stop_wins, progress, first_ending)) = ended {
             self.observe_confinement_refusal(&run_dir);
             // A supervisor killed from outside can leave the shell it started in
             // the run's process group. The boundary settles the run in this order:
@@ -1888,7 +1932,6 @@ impl Inner {
                 agent,
                 end,
                 now,
-                started,
                 &state_root,
                 Some(&run_dir),
                 wake_mode,
@@ -2235,6 +2278,10 @@ impl Inner {
             }
         });
         let role = crate::run::RoleRunPlan {
+            workspace_read_only: saved_agent.workspace_read_only(),
+            tool_profile: (saved_agent.tool_profile() != settings::ToolProfile::Default)
+                .then(|| saved_agent.tool_profile().id().to_owned())
+                .unwrap_or_default(),
             wake_reason: wake_reason.unwrap_or_default(),
             context: (role_context != settings::RoleContextConfig::default())
                 .then_some(role_context),
@@ -2787,7 +2834,6 @@ fn finish_session(
     agent: &mut AgentRuntime,
     end: SessionEnd,
     now: Instant,
-    started: Instant,
     state_root: &Path,
     attempt_dir: Option<&Path>,
     wake_mode: settings::WakeMode,
@@ -2796,7 +2842,6 @@ fn finish_session(
     // The run's own ending is used even when the user has just pressed Stop: the
     // selector already chose Stopped only when the stop genuinely ended the run.
     // A stop after a terminal record changes the desired state, not this ending.
-    let ran = now.saturating_duration_since(started);
     agent.recent.push_back(end.clone());
     while agent.recent.len() > 10 {
         agent.recent.pop_front();
@@ -2852,7 +2897,13 @@ fn finish_session(
         }
     }
     agent.last_result = result;
+    if matches!(end, SessionEnd::NoWork { .. }) {
+        reset_spin_guard(agent);
+    }
     let wake_pending = std::mem::take(&mut agent.wake_pending);
+    if wake_pending {
+        reset_spin_guard(agent);
+    }
     if agent.desired == Desired::Stopped
         || (matches!(end, SessionEnd::Stopped { .. }) && !wake_pending)
     {
@@ -2862,14 +2913,6 @@ fn finish_session(
         agent.event_debounce_at = None;
         return;
     }
-    // A fresh Start or incoming Forgejo event received while this session was already in
-    // flight means new work may have arrived; launch the follow-up run immediately.
-    // Otherwise:
-    // - `NoWork` / `Warned` obey the role's `wake_mode` (`periodic`: 20s or custom interval;
-    //   `hybrid`: 300s fallback or custom interval, interruptible by webhooks; `event`: park
-    //   silently until a matching webhook or manual Start).
-    // - `Succeeded` / long runs keep the short restart cadence.
-    // - Quick failures use exponential backoff.
     let delay = if wake_pending {
         agent.quick_failures = 0;
         agent.waiting_for_event = false;
@@ -2891,10 +2934,48 @@ fn finish_session(
                 Duration::from_secs(wake_interval_secs.max(1))
             }
         }
-    } else if matches!(end, SessionEnd::Succeeded) || ran >= LONG_SESSION {
+    } else if matches!(end, SessionEnd::Succeeded) {
         agent.quick_failures = 0;
         agent.waiting_for_event = false;
-        RESTART_DELAY
+        agent.autonomous_streak = agent.autonomous_streak.saturating_add(1);
+        let progress = attempt_dir
+            .map(work_progress_signature)
+            .unwrap_or(WorkProgress { forward: false });
+        if progress.forward {
+            agent.stagnant_streak = 0;
+        } else {
+            agent.stagnant_streak = agent.stagnant_streak.saturating_add(1);
+        }
+        if agent.stagnant_streak >= 2 {
+            if wake_mode == settings::WakeMode::Event && agent.stagnant_streak >= 3 {
+                agent.waiting_for_event = true;
+                agent.next_at = None;
+                agent.last_result = Some(
+                    "paused after repeated runs made no forward progress; waiting for a new event or Start"
+                        .to_owned(),
+                );
+                agent.session = SessionState::Restarting {
+                    next_at: SystemTime::now(),
+                    last: end,
+                };
+                return;
+            }
+            let delay = stagnant_backoff(agent.stagnant_streak, wake_interval_secs);
+            agent.last_result = Some(format!(
+                "repeated runs made no forward progress; retrying in {}s",
+                delay.as_secs()
+            ));
+            delay
+        } else if agent.autonomous_streak > MAX_CONSECUTIVE_AUTONOMOUS_RUNS {
+            let delay = autonomous_backoff(agent.autonomous_streak);
+            agent.last_result = Some(format!(
+                "autonomous run limit reached; cooling down for {}s",
+                delay.as_secs()
+            ));
+            delay
+        } else {
+            RESTART_DELAY
+        }
     } else {
         agent.waiting_for_event = false;
         let delay = backoff_for_quick_failure(agent.quick_failures);
@@ -2929,6 +3010,7 @@ impl Engine {
             let Some(index) = inner.agent_index(name) else {
                 return Err(format!("there is no agent named `{name}`"));
             };
+            reset_spin_guard(&mut inner.agents[index]);
             if removal_marked(&inner.options.layout, name)
                 || removal_requested(&inner.options.layout, name)
             {
@@ -3473,6 +3555,22 @@ impl EngineApi for Engine {
                             "native".to_owned()
                         }
                     }),
+                workspace_access: inner
+                    .settings
+                    .agent(&agent.name)
+                    .map(|saved| {
+                        if saved.workspace_read_only() {
+                            settings::WorkspaceAccess::ReadOnly.id().to_owned()
+                        } else {
+                            settings::WorkspaceAccess::ReadWrite.id().to_owned()
+                        }
+                    })
+                    .unwrap_or_else(|| settings::WorkspaceAccess::ReadWrite.id().to_owned()),
+                tool_profile: inner
+                    .settings
+                    .agent(&agent.name)
+                    .map(|saved| saved.tool_profile().id().to_owned())
+                    .unwrap_or_else(|| settings::ToolProfile::Default.id().to_owned()),
                 pending_steers: crate::steer::pending_count(
                     inner.options.layout.state_root(),
                     &agent.name,
@@ -3968,6 +4066,44 @@ impl EngineApi for Engine {
                         "`{name}`'s Codex sandbox is saved for its next run"
                     ));
                 }
+                Ok(())
+            }
+            Command::SetAgentWorkspaceAccess { name, access } => {
+                let access = settings::WorkspaceAccess::parse(&access)
+                    .ok_or_else(|| "unknown workspace access".to_owned())?;
+                let Some(index) = inner.agent_index(&name) else {
+                    return Err(format!("there is no agent named `{name}`"));
+                };
+                let mut next = inner.settings.clone();
+                let Some(saved) = next.agent_mut(&name) else {
+                    return Err(format!("there is no agent named `{name}`"));
+                };
+                saved.set_workspace_access(access);
+                next.save(&inner.settings_path)
+                    .map_err(|error| format!("workspace access was not saved: {error}"))?;
+                inner.settings = next;
+                inner.agents[index].last_error = None;
+                inner.note(format!(
+                    "`{name}` workspace access is saved for its next run"
+                ));
+                Ok(())
+            }
+            Command::SetAgentToolProfile { name, profile } => {
+                let profile = settings::ToolProfile::parse(&profile)
+                    .ok_or_else(|| "unknown tool profile".to_owned())?;
+                let Some(index) = inner.agent_index(&name) else {
+                    return Err(format!("there is no agent named `{name}`"));
+                };
+                let mut next = inner.settings.clone();
+                let Some(saved) = next.agent_mut(&name) else {
+                    return Err(format!("there is no agent named `{name}`"));
+                };
+                saved.set_tool_profile(profile);
+                next.save(&inner.settings_path)
+                    .map_err(|error| format!("tool profile was not saved: {error}"))?;
+                inner.settings = next;
+                inner.agents[index].last_error = None;
+                inner.note(format!("`{name}` tool profile is saved for its next run"));
                 Ok(())
             }
             Command::InstallProgram { id } => {
@@ -4467,6 +4603,7 @@ impl EngineApi for Engine {
                     agent.session_number = 0;
                 }
                 agent.quick_failures = 0;
+                reset_spin_guard(agent);
                 agent.next_at = None;
                 agent.waiting_for_event = false;
                 agent.event_debounce_at = None;
@@ -4495,6 +4632,7 @@ impl EngineApi for Engine {
                     return Err(format!("there is no agent named `{name}`"));
                 };
                 let grace = inner.options.stop_grace;
+                reset_spin_guard(&mut inner.agents[index]);
                 stop_agent(&mut inner.agents[index], grace)?;
                 inner.agents[index].desired = Desired::Stopped;
                 match inner.commit_settings(|settings| {
@@ -5823,6 +5961,8 @@ fn session_job(
             &native.model,
             native.vision,
             &native.codex_sandbox,
+            request.role.workspace_read_only,
+            &request.role.tool_profile,
             &effective_perms,
             &request.role.env,
             &role_secrets,
@@ -5851,6 +5991,8 @@ fn session_job(
             model: native.model.clone(),
             vision: native.vision,
             codex_sandbox: native.codex_sandbox.clone(),
+            workspace_read_only: request.role.workspace_read_only,
+            tool_profile: request.role.tool_profile.clone(),
             timeout_secs: request.timeout_secs,
             idle_secs: runtime_idle_secs,
             permissions: effective_perms,
@@ -5936,7 +6078,6 @@ fn session_job(
             guard.agents[index].starting = false;
             guard.agents[index].starting_pid = None;
             guard.agents[index].starting_run_dir = None;
-            let started = guard.agents[index].starting_since.unwrap_or(now);
             let state_root = guard.options.layout.state_root().to_path_buf();
             let (wake_mode, wake_interval_secs) = guard.role_wake_schedule(&request.agent);
             let agent = &mut guard.agents[index];
@@ -5944,7 +6085,6 @@ fn session_job(
                 agent,
                 SessionEnd::Failed { reason },
                 now,
-                started,
                 &state_root,
                 Some(&request.run_dir),
                 wake_mode,
@@ -6153,7 +6293,6 @@ fn session_job(
                 agent,
                 SessionEnd::Failed { reason },
                 now,
-                started_at,
                 &state_root,
                 Some(&request.run_dir),
                 wake_mode,
@@ -8140,7 +8279,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_failure_resets_the_backoff_to_the_visible_idle() {
+    fn a_long_failure_continues_the_failure_backoff() {
         let root = scratch_root("engine-long");
         let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
         let clock = Arc::new(FakeClock::new());
@@ -8156,8 +8295,12 @@ mod tests {
         fake.finish_current(1);
         tick(&mut engine, &clock, Duration::ZERO);
         let started = fake.counts().1;
-        tick(&mut engine, &clock, Duration::from_secs(4));
-        assert_eq!(fake.counts().1, started, "a long failure did not wait 5 s");
+        tick(&mut engine, &clock, Duration::from_secs(19));
+        assert_eq!(
+            fake.counts().1,
+            started,
+            "a long failure bypassed the twenty-second failure backoff"
+        );
         tick(&mut engine, &clock, Duration::from_secs(1));
         wait_started(&fake, started + 1);
         fake.finish_current(0);
@@ -8189,10 +8332,281 @@ mod tests {
             run_dir.join(run::STOPPED_FILE).is_file(),
             "a timed-out run left no stop record"
         );
-        tick(&mut engine, &clock, RESTART_DELAY);
+        tick(&mut engine, &clock, QUICK_FAILURE_DELAY);
         wait_started(&fake, 2);
         fake.finish_current(0);
         tick(&mut engine, &clock, Duration::ZERO);
+    }
+
+    #[test]
+    fn consecutive_long_failures_timeouts_and_refusals_back_off_exponentially() {
+        let root = scratch_root("engine-long-failure-backoff");
+        let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+        let clock = Arc::new(FakeClock::new());
+        let fake = Arc::new(FakeSpawner::new());
+        let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+        tick(&mut engine, &clock, Duration::ZERO);
+        wait_started(&fake, 1);
+
+        tick(&mut engine, &clock, LONG_SESSION);
+        fake.finish_current(1);
+        tick(&mut engine, &clock, Duration::ZERO);
+        tick(&mut engine, &clock, QUICK_FAILURE_DELAY);
+        wait_started(&fake, 2);
+
+        tick(&mut engine, &clock, LONG_SESSION);
+        fake.finish_current(1);
+        tick(&mut engine, &clock, Duration::ZERO);
+        tick(&mut engine, &clock, Duration::from_secs(19));
+        assert_eq!(fake.counts().1, 2);
+        tick(&mut engine, &clock, Duration::from_secs(1));
+        wait_started(&fake, 3);
+
+        tick(&mut engine, &clock, DEFAULT_SESSION_TIMEOUT);
+        tick(&mut engine, &clock, Duration::from_secs(39));
+        assert_eq!(fake.counts().1, 3);
+        tick(&mut engine, &clock, Duration::from_secs(1));
+        wait_started(&fake, 4);
+
+        let run_dir = fake.last_run_dir().expect("refused run");
+        write_terminal_record(&run_dir, run::RunOutcome::Refused, "policy refusal");
+        tick(&mut engine, &clock, LONG_SESSION);
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        tick(&mut engine, &clock, Duration::from_secs(79));
+        assert_eq!(fake.counts().1, 4);
+        tick(&mut engine, &clock, Duration::from_secs(1));
+        wait_started(&fake, 5);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn work_progress_distinguishes_forward_changes_from_comment_only_targets() {
+        let root = scratch_root("engine-progress-signature");
+        fs::create_dir_all(root.join("mcp-state")).expect("ledger dir");
+        run::write_facts(
+            &root,
+            &run::RunFacts {
+                comments: vec![
+                    run::WorkComment { repository: Some("team/b".to_owned()), number: 2 },
+                    run::WorkComment { repository: Some("team/a".to_owned()), number: 1 },
+                ],
+                ..run::RunFacts::default()
+            },
+        )
+        .expect("facts");
+        fs::write(
+            root.join("mcp-state/calls.jsonl"),
+            "{\"tool\":\"forgejo_comment\",\"repository\":\"team/a\",\"number\":1,\"ok\":true,\"accepted\":true,\"write\":true}\n",
+        )
+        .expect("ledger");
+        let comments = work_progress_signature(&root);
+        assert!(!comments.forward);
+
+        run::write_facts(
+            &root,
+            &run::RunFacts { push: Some("topic".to_owned()), ..run::RunFacts::default() },
+        )
+        .expect("push facts");
+        assert!(work_progress_signature(&root).forward);
+
+        run::write_facts(
+            &root,
+            &run::RunFacts { state_mutations: 1, ..run::RunFacts::default() },
+        )
+        .expect("mutation facts");
+        assert!(work_progress_signature(&root).forward);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_comment_target_progress(run_dir: &Path, number: u64) {
+        run::write_facts(
+            run_dir,
+            &run::RunFacts {
+                comments: vec![run::WorkComment {
+                    repository: Some("team/repo".to_owned()),
+                    number,
+                }],
+                ..run::RunFacts::default()
+            },
+        )
+        .expect("comment facts");
+    }
+
+    fn write_comment_progress(run_dir: &Path) {
+        write_comment_target_progress(run_dir, 7);
+    }
+
+    fn write_comment_review_progress(run_dir: &Path) {
+        let mut transcript = crate::transcript::Transcript::open(run_dir).expect("transcript");
+        transcript
+            .append(&crate::transcript::Record::forgejo_result_with_branch(
+                0,
+                1,
+                crate::forgejo_tools::REVIEW_PULL_REQUEST,
+                Some("team/repo"),
+                Some(7),
+                "reviewed team/repo#7 (COMMENT)",
+                None,
+                Some("reviewed"),
+                None,
+            ))
+            .expect("COMMENT review");
+        let facts = run::facts_from_records(run_dir);
+        assert_eq!(facts.state_mutations, 0);
+        run::write_facts(run_dir, &facts).expect("review facts");
+    }
+
+    #[test]
+    fn stagnant_comment_repeats_back_off_and_no_work_resets_the_streak() {
+        let root = scratch_root("engine-stagnant-comments");
+        let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+        let clock = Arc::new(FakeClock::new());
+        let fake = Arc::new(FakeSpawner::new());
+        let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+        tick(&mut engine, &clock, Duration::ZERO);
+        wait_started(&fake, 1);
+        write_comment_progress(&fake.last_run_dir().unwrap());
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        tick(&mut engine, &clock, RESTART_DELAY);
+        wait_started(&fake, 2);
+
+        write_comment_progress(&fake.last_run_dir().unwrap());
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        tick(&mut engine, &clock, Duration::from_secs(29));
+        assert_eq!(fake.counts().1, 2);
+        tick(&mut engine, &clock, Duration::from_secs(1));
+        wait_started(&fake, 3);
+
+        write_comment_progress(&fake.last_run_dir().unwrap());
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        tick(&mut engine, &clock, Duration::from_secs(59));
+        assert_eq!(fake.counts().1, 3);
+        tick(&mut engine, &clock, Duration::from_secs(1));
+        wait_started(&fake, 4);
+
+        let run_dir = fake.last_run_dir().unwrap();
+        write_terminal_record(&run_dir, run::RunOutcome::NoWork, "nothing assigned");
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        let inner = lock_inner(&engine.inner);
+        assert_eq!(inner.agents[0].stagnant_streak, 0);
+        assert_eq!(inner.agents[0].autonomous_streak, 0);
+        drop(inner);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn event_mode_parks_after_alternating_stagnant_targets_and_start_recovers() {
+        let root = scratch_root("engine-stagnant-event-park");
+        let mut settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+        settings.agent_mut("agent-1").unwrap().wake_mode = Some("event".to_owned());
+        let clock = Arc::new(FakeClock::new());
+        let fake = Arc::new(FakeSpawner::new());
+        let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+        tick(&mut engine, &clock, Duration::ZERO);
+        wait_started(&fake, 1);
+        for (run, delay) in [(1, RESTART_DELAY), (2, Duration::from_secs(30))] {
+            write_comment_target_progress(&fake.last_run_dir().unwrap(), if run == 1 { 7 } else { 8 });
+            fake.finish_current(0);
+            tick(&mut engine, &clock, Duration::ZERO);
+            tick(&mut engine, &clock, delay);
+            wait_started(&fake, run + 1);
+        }
+        write_comment_target_progress(&fake.last_run_dir().unwrap(), 7);
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        let board = engine.board();
+        assert!(board.agents[0].last_result.as_deref().unwrap_or_default().contains("paused after repeated runs"));
+        assert!(lock_inner(&engine.inner).agents[0].next_at.is_none());
+        tick(&mut engine, &clock, Duration::from_secs(300));
+        assert_eq!(fake.counts().1, 3);
+        engine.send(Command::Start { name: "agent-1".to_owned() }).expect("manual start");
+        tick(&mut engine, &clock, Duration::ZERO);
+        wait_started(&fake, 4);
+        let inner = lock_inner(&engine.inner);
+        assert_eq!(inner.agents[0].stagnant_streak, 0);
+        assert_eq!(inner.agents[0].autonomous_streak, 0);
+        drop(inner);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn alternating_comments_and_comment_reviews_also_park_in_event_mode() {
+        let root = scratch_root("engine-comment-review-park");
+        let mut settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+        settings.agent_mut("agent-1").unwrap().wake_mode = Some("event".to_owned());
+        let clock = Arc::new(FakeClock::new());
+        let fake = Arc::new(FakeSpawner::new());
+        let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+        tick(&mut engine, &clock, Duration::ZERO);
+        wait_started(&fake, 1);
+        for (run, delay) in [(1, RESTART_DELAY), (2, Duration::from_secs(30))] {
+            if run == 1 {
+                write_comment_review_progress(&fake.last_run_dir().unwrap());
+            } else {
+                write_comment_progress(&fake.last_run_dir().unwrap());
+            }
+            fake.finish_current(0);
+            tick(&mut engine, &clock, Duration::ZERO);
+            tick(&mut engine, &clock, delay);
+            wait_started(&fake, run + 1);
+        }
+        write_comment_review_progress(&fake.last_run_dir().unwrap());
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        assert!(lock_inner(&engine.inner).agents[0].next_at.is_none());
+        assert_eq!(lock_inner(&engine.inner).agents[0].stagnant_streak, 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forward_progress_stays_fast_until_the_autonomous_burst_cooldown() {
+        let root = scratch_root("engine-autonomous-cooldown");
+        let settings = write_ready(&root, &[("agent-1", Desired::Started)]);
+        let clock = Arc::new(FakeClock::new());
+        let fake = Arc::new(FakeSpawner::new());
+        let mut engine = open_test_engine(&root, settings, Arc::clone(&clock), Arc::clone(&fake));
+        tick(&mut engine, &clock, Duration::ZERO);
+        wait_started(&fake, 1);
+        for run in 1..=8 {
+            run::write_facts(
+                &fake.last_run_dir().unwrap(),
+                &run::RunFacts { push: Some(format!("topic-{run}")), ..run::RunFacts::default() },
+            )
+            .expect("push facts");
+            fake.finish_current(0);
+            tick(&mut engine, &clock, Duration::ZERO);
+            tick(&mut engine, &clock, RESTART_DELAY);
+            wait_started(&fake, run + 1);
+        }
+        run::write_facts(
+            &fake.last_run_dir().unwrap(),
+            &run::RunFacts { push: Some("topic-9".to_owned()), ..run::RunFacts::default() },
+        )
+        .expect("push facts");
+        fake.finish_current(0);
+        tick(&mut engine, &clock, Duration::ZERO);
+        tick(&mut engine, &clock, Duration::from_secs(29));
+        assert_eq!(fake.counts().1, 9);
+        tick(&mut engine, &clock, Duration::from_secs(1));
+        wait_started(&fake, 10);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn spin_backoffs_have_the_expected_sequence() {
+        assert_eq!(stagnant_backoff(2, 20), Duration::from_secs(30));
+        assert_eq!(stagnant_backoff(3, 20), Duration::from_secs(60));
+        assert_eq!(stagnant_backoff(4, 20), Duration::from_secs(120));
+        assert_eq!(stagnant_backoff(5, 20), Duration::from_secs(300));
+        assert_eq!(autonomous_backoff(9), Duration::from_secs(30));
+        assert_eq!(autonomous_backoff(10), Duration::from_secs(60));
+        assert_eq!(autonomous_backoff(11), Duration::from_secs(120));
+        assert_eq!(autonomous_backoff(12), Duration::from_secs(300));
     }
 
     fn write_terminal_record(run_dir: &Path, outcome: run::RunOutcome, reason: &str) {

@@ -321,8 +321,12 @@ fn handle_connection(
         thread::sleep(reply.delay);
     }
 
+    let content_type = reply
+        .content_type
+        .as_deref()
+        .unwrap_or("application/json");
     let mut response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         reply.status,
         reason(reply.status),
         reply.body.len()

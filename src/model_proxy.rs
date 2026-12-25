@@ -10,8 +10,8 @@
 //! tool identity while the connection sees only plain function calls.
 //!
 //! It is a fixed-target loopback transport, like the run's Git transport: it
-//! accepts only this run's model traffic, forwards it to the one configured
-//! endpoint, and holds no model key of its own.
+//! accepts only this run's authenticated model traffic and holds the upstream key
+//! in supervisor memory, injecting it only on the fixed upstream hop.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,6 +23,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use crate::credentials::Secret;
+use crate::harness::Protocol;
 
 /// The largest request or reply body this bridge will carry.
 const MAX_BODY: usize = 32 * 1024 * 1024;
@@ -146,7 +149,16 @@ fn extract_additional_tools(body: &mut Value) {
 
 /// The canonical flat names of one request's tools and history calls.
 pub fn flatten_request(body: &mut Value) -> FlatNames {
+    flatten_request_with_policy(body, false)
+}
+
+fn flatten_request_with_policy(body: &mut Value, mcp_only: bool) -> FlatNames {
     extract_additional_tools(body);
+    if mcp_only
+        && let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut)
+    {
+        tools.retain(|tool| tool.get("type").and_then(Value::as_str) == Some("namespace"));
+    }
     let mut names = FlatNames::new();
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         let mut flat = Vec::new();
@@ -304,6 +316,59 @@ fn flatten_history_item(item: &mut Value, names: &mut FlatNames) {
     }
 }
 
+fn rewrite_reply_with_policy(
+    value: &mut Value,
+    names: &FlatNames,
+    mcp_only: bool,
+) -> Result<(), String> {
+    rewrite_reply(value, names);
+    if mcp_only {
+        validate_reply_tool_calls(value, names)?;
+    }
+    Ok(())
+}
+
+fn validate_reply_tool_calls(value: &Value, names: &FlatNames) -> Result<(), String> {
+    if let Some(output) = value.get("output").and_then(Value::as_array) {
+        for item in output {
+            validate_reply_item(item, names)?;
+        }
+    }
+    if let Some(response) = value.get("response") {
+        validate_reply_tool_calls(response, names)?;
+    }
+    if let Some(item) = value.get("item") {
+        validate_reply_item(item, names)?;
+    }
+    Ok(())
+}
+
+fn validate_reply_item(item: &Value, names: &FlatNames) -> Result<(), String> {
+    let kind = item.get("type").and_then(Value::as_str);
+    if kind != Some("function_call") && kind != Some("custom_tool_call") {
+        return Ok(());
+    }
+    let namespace = item
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let allowed = !namespace.is_empty()
+        && names.values().any(|tool| {
+            tool.namespace == namespace && tool.name == name
+        });
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "the mcp-only model proxy blocked unauthorized tool call `{name}`"
+        ))
+    }
+}
+
 /// Restore the namespace or custom call shape on every plain call in a reply.
 pub fn rewrite_reply(value: &mut Value, names: &FlatNames) {
     if let Some(output) = value.get_mut("output").and_then(Value::as_array_mut) {
@@ -389,82 +454,350 @@ fn custom_input(arguments: Option<&Value>) -> String {
     }
 }
 
+/// Unified WHATWG SSE event framer/validator shared by both streaming and
+/// buffered response paths so split `data:` lines and CR/LF/CRLF line endings
+/// are reassembled before JSON parsing and policy checks.
+struct SseEventProcessor {
+    line_buf: Vec<u8>,
+    pending_cr: bool,
+    seen_first_line: bool,
+    event_bytes: usize,
+    raw_lines: Vec<String>,
+    meta_lines: Vec<String>,
+    data_lines: Vec<String>,
+}
+
+impl SseEventProcessor {
+    fn new() -> Self {
+        Self {
+            line_buf: Vec::new(),
+            pending_cr: false,
+            seen_first_line: false,
+            event_bytes: 0,
+            raw_lines: Vec::new(),
+            meta_lines: Vec::new(),
+            data_lines: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        chunk: &[u8],
+        names: &FlatNames,
+        strict_mcp_only: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut emitted = Vec::new();
+        for &byte in chunk {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if byte == b'\n' {
+                    if let Some(event) = self.complete_line("\r\n", names, strict_mcp_only)? {
+                        emitted.push(event);
+                    }
+                    continue;
+                }
+                if let Some(event) = self.complete_line("\r", names, strict_mcp_only)? {
+                    emitted.push(event);
+                }
+            }
+            match byte {
+                b'\r' => self.pending_cr = true,
+                b'\n' => {
+                    if let Some(event) = self.complete_line("\n", names, strict_mcp_only)? {
+                        emitted.push(event);
+                    }
+                }
+                _ => {
+                    if self.event_bytes.saturating_add(self.line_buf.len()) >= MAX_BODY {
+                        return Err("the SSE event is too large".to_owned());
+                    }
+                    self.line_buf.push(byte);
+                }
+            }
+        }
+        Ok(emitted)
+    }
+
+    fn finish(
+        &mut self,
+        names: &FlatNames,
+        strict_mcp_only: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut emitted = Vec::new();
+        if self.pending_cr {
+            self.pending_cr = false;
+            if let Some(event) = self.complete_line("\r", names, strict_mcp_only)? {
+                emitted.push(event);
+            }
+        } else if !self.line_buf.is_empty() {
+            if let Some(event) = self.complete_line("", names, strict_mcp_only)? {
+                emitted.push(event);
+            }
+        }
+        if !self.raw_lines.is_empty() {
+            emitted.push(self.flush_event("", names, strict_mcp_only)?);
+        }
+        Ok(emitted)
+    }
+
+    fn complete_line(
+        &mut self,
+        ending: &str,
+        names: &FlatNames,
+        strict_mcp_only: bool,
+    ) -> Result<Option<String>, String> {
+        let bytes = std::mem::take(&mut self.line_buf);
+        let owned = String::from_utf8_lossy(&bytes).into_owned();
+        let line = if !self.seen_first_line {
+            self.seen_first_line = true;
+            owned.strip_prefix('\u{feff}').unwrap_or(&owned)
+        } else {
+            owned.as_str()
+        };
+        if line.is_empty() {
+            if self.raw_lines.is_empty() {
+                return Ok(Some(ending.to_owned()));
+            }
+            return self.flush_event(ending, names, strict_mcp_only).map(Some);
+        }
+        self.event_bytes = self
+            .event_bytes
+            .saturating_add(line.len())
+            .saturating_add(ending.len());
+        if self.event_bytes > MAX_BODY {
+            return Err("the SSE event is too large".to_owned());
+        }
+        let with_ending = format!("{line}{ending}");
+        self.raw_lines.push(with_ending.clone());
+        if line == "data" {
+            self.data_lines.push(String::new());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            self.data_lines.push(value.to_owned());
+        } else if is_sse_meta_line(line) {
+            self.meta_lines.push(with_ending);
+        } else if strict_mcp_only {
+            return Err("the model proxy refused an unparseable SSE data payload".to_owned());
+        } else {
+            self.meta_lines.push(with_ending);
+        }
+        Ok(None)
+    }
+
+    fn flush_event(
+        &mut self,
+        trailing_blank: &str,
+        names: &FlatNames,
+        strict_mcp_only: bool,
+    ) -> Result<String, String> {
+        let raw_lines = std::mem::take(&mut self.raw_lines);
+        let meta_lines = std::mem::take(&mut self.meta_lines);
+        let data_lines = std::mem::take(&mut self.data_lines);
+        self.event_bytes = 0;
+
+        if data_lines.is_empty() {
+            let mut out = raw_lines.concat();
+            out.push_str(trailing_blank);
+            return Ok(out);
+        }
+
+        let joined = data_lines.join("\n");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            let mut out = raw_lines.concat();
+            out.push_str(trailing_blank);
+            return Ok(out);
+        }
+
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(mut event) => {
+                rewrite_reply_with_policy(&mut event, names, strict_mcp_only)?;
+                let line_ending = if !trailing_blank.is_empty() {
+                    trailing_blank
+                } else {
+                    raw_lines
+                        .last()
+                        .map(|last| {
+                            if last.ends_with("\r\n") {
+                                "\r\n"
+                            } else if last.ends_with('\n') {
+                                "\n"
+                            } else if last.ends_with('\r') {
+                                "\r"
+                            } else {
+                                ""
+                            }
+                        })
+                        .unwrap_or("")
+                };
+                let mut out = meta_lines.concat();
+                out.push_str(&format!("data: {event}{line_ending}{trailing_blank}"));
+                Ok(out)
+            }
+            Err(_) if strict_mcp_only => {
+                Err("the model proxy refused an unparseable SSE data payload".to_owned())
+            }
+            Err(_) => {
+                let mut out = raw_lines.concat();
+                out.push_str(trailing_blank);
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn is_sse_meta_line(line: &str) -> bool {
+    line.starts_with(':')
+        || line == "event"
+        || line.starts_with("event:")
+        || line == "id"
+        || line.starts_with("id:")
+        || line == "retry"
+        || line.starts_with("retry:")
+}
+
+fn body_looks_like_sse(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    text.split(['\n', '\r']).any(|line| {
+        let trimmed = line.trim_start();
+        trimmed == "data" || trimmed.starts_with("data:")
+    })
+}
+
+fn rewrite_sse_body(
+    body: &[u8],
+    names: &FlatNames,
+    strict_mcp_only: bool,
+) -> Result<Vec<u8>, String> {
+    let mut processor = SseEventProcessor::new();
+    let mut out = String::with_capacity(body.len());
+    for piece in processor.push(body, names, strict_mcp_only)? {
+        out.push_str(&piece);
+    }
+    for piece in processor.finish(names, strict_mcp_only)? {
+        out.push_str(&piece);
+    }
+    Ok(out.into_bytes())
+}
+
 /// Restore namespaces in a streamed server-sent event body.
 pub fn rewrite_sse(body: &str, names: &FlatNames) -> String {
-    let mut out = String::with_capacity(body.len());
-    for line in body.split_inclusive('\n') {
-        out.push_str(&rewrite_sse_line(line, names));
-    }
-    out
+    let bytes =
+        rewrite_sse_body(body.as_bytes(), names, false).expect("unrestricted SSE rewrite");
+    String::from_utf8(bytes).expect("valid UTF-8 rewritten SSE")
 }
 
-/// Restore namespaces on one SSE line, preserving its line ending.
-fn rewrite_sse_line(line: &str, names: &FlatNames) -> String {
-    let ending = if line.ends_with("\r\n") {
-        "\r\n"
-    } else if line.ends_with('\n') {
-        "\n"
-    } else {
-        ""
-    };
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let Some(data) = trimmed.strip_prefix("data:") else {
-        return line.to_owned();
-    };
-    let data = data.trim_start();
-    if data.is_empty() || data == "[DONE]" {
-        return line.to_owned();
-    }
-    let Ok(mut event) = serde_json::from_str::<Value>(data) else {
-        return line.to_owned();
-    };
-    rewrite_reply(&mut event, names);
-    format!("data: {}{ending}", event)
-}
-
-/// The loopback bridge for one run's Responses traffic.
+/// The loopback bridge for one run's model traffic.
 pub struct ModelProxy {
     address: SocketAddr,
+    proxy_secret: String,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
+struct ProxyConfig {
+    upstream: String,
+    real_api_key: Secret,
+    proxy_secret: String,
+    protocol: Protocol,
+    translate_codex_responses: bool,
+    mcp_only: bool,
+    require_auth: bool,
+}
+
 impl ModelProxy {
-    /// Start a bridge to one configured model base address.
-    ///
-    /// `session_timeout` is the total bound for one request. `idle_timeout`
-    /// resets on every body byte received, so a continuous stream can outlive
-    /// it while a silent connection is cut off.
+    /// Start the legacy unauthenticated Codex translation bridge used by older callers.
     pub fn start(
         upstream_base: &str,
         session_timeout: Duration,
         idle_timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            upstream_base,
+            session_timeout,
+            idle_timeout,
+            Secret::empty(),
+            Protocol::Responses,
+            true,
+            false,
+            false,
+        )
+    }
+
+    /// Start a credentialed fixed-target proxy. The upstream key remains in this
+    /// supervisor-owned value; confined clients receive only `proxy_secret()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_secure(
+        upstream_base: &str,
+        session_timeout: Duration,
+        idle_timeout: Duration,
+        real_api_key: Secret,
+        protocol: Protocol,
+        translate_codex_responses: bool,
+        mcp_only: bool,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            upstream_base,
+            session_timeout,
+            idle_timeout,
+            real_api_key,
+            protocol,
+            translate_codex_responses,
+            mcp_only,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        upstream_base: &str,
+        session_timeout: Duration,
+        idle_timeout: Duration,
+        real_api_key: Secret,
+        protocol: Protocol,
+        translate_codex_responses: bool,
+        mcp_only: bool,
+        require_auth: bool,
     ) -> Result<Self, String> {
         let base = upstream_base.trim().trim_end_matches('/');
         if !base.starts_with("http://") && !base.starts_with("https://") {
             return Err("the model address is not a usable HTTP address".to_owned());
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|error| format!("the run's Responses bridge cannot listen: {error}"))?;
+            .map_err(|error| format!("the run's model proxy cannot listen: {error}"))?;
         listener
             .set_nonblocking(true)
-            .map_err(|error| format!("the run's Responses bridge cannot poll: {error}"))?;
+            .map_err(|error| format!("the run's model proxy cannot poll: {error}"))?;
         let address = listener
             .local_addr()
-            .map_err(|error| format!("the run's Responses bridge has no address: {error}"))?;
+            .map_err(|error| format!("the run's model proxy has no address: {error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
-        let upstream = base.to_owned();
+        let proxy_secret = format!(
+            "gewu-proxy-{}",
+            crate::mode::random_hex_256()
+                .map_err(|error| format!("the model proxy secret cannot be generated: {error}"))?
+        );
+        let config = Arc::new(ProxyConfig {
+            upstream: base.to_owned(),
+            real_api_key,
+            proxy_secret: proxy_secret.clone(),
+            protocol,
+            translate_codex_responses,
+            mcp_only,
+            require_auth,
+        });
         let handle = std::thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let upstream = upstream.clone();
-                        // One connection at a time is normal; a connection owns its
-                        // own stream so dropping the run never waits on a silent
-                        // upstream body.
+                    Ok((stream, peer)) => {
+                        if !peer.ip().is_loopback() {
+                            continue;
+                        }
+                        let config = Arc::clone(&config);
                         std::thread::spawn(move || {
-                            let _ = serve(stream, &upstream, session_timeout, idle_timeout);
+                            let _ = serve(stream, &config, session_timeout, idle_timeout);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -476,6 +809,7 @@ impl ModelProxy {
         });
         Ok(Self {
             address,
+            proxy_secret,
             stop,
             handle: Some(handle),
         })
@@ -484,6 +818,10 @@ impl ModelProxy {
     /// The base URL the program should use for this run.
     pub fn url(&self) -> String {
         format!("http://{}", self.address)
+    }
+
+    pub fn proxy_secret(&self) -> &str {
+        &self.proxy_secret
     }
 }
 
@@ -507,7 +845,7 @@ struct HttpRequest {
 
 fn serve(
     mut stream: TcpStream,
-    upstream: &str,
+    config: &ProxyConfig,
     session_timeout: Duration,
     idle_timeout: Duration,
 ) -> std::io::Result<()> {
@@ -516,11 +854,19 @@ fn serve(
     let Some(request) = read_request(&mut stream)? else {
         return Ok(());
     };
-    let target = format!("{upstream}{}", request.path);
-    let (body, names) = if is_responses_path(&request.path) {
+    if config.require_auth && !authorized(&request.headers, &config.proxy_secret) {
+        return write_bridge_error(
+            &mut stream,
+            401,
+            "the model proxy rejected the request token",
+            &config.real_api_key,
+        );
+    }
+    let target = format!("{}{}", config.upstream, request.path);
+    let (body, names) = if config.translate_codex_responses && is_responses_path(&request.path) {
         match serde_json::from_slice::<Value>(&request.body) {
             Ok(mut value) => {
-                let names = flatten_request(&mut value);
+                let names = flatten_request_with_policy(&mut value, config.mcp_only);
                 (serde_json::to_vec(&value).unwrap_or(request.body), names)
             }
             Err(_) => (request.body, FlatNames::new()),
@@ -534,36 +880,95 @@ fn serve(
         &request.headers,
         body,
         session_timeout,
+        &config.real_api_key,
+        config.protocol,
     ) {
         Ok(upstream) => upstream,
         Err(error) => {
-            let message = format!(
-                "the model connection could not be reached through the run's Responses bridge: {error}"
-            );
-            return write_bridge_error(&mut stream, 502, &message);
+            let message = format!("the model connection could not be reached through the proxy: {error}");
+            return write_bridge_error(&mut stream, 502, &message, &config.real_api_key);
         }
     };
+    if (300..400).contains(&upstream.status) {
+        return write_bridge_error(
+            &mut stream,
+            502,
+            "the model proxy refused an upstream redirect",
+            &config.real_api_key,
+        );
+    }
     let content_type = upstream
         .headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.to_ascii_lowercase())
         .unwrap_or_default();
+    let strict_codex_mcp_only = config.mcp_only && config.translate_codex_responses;
     if content_type.contains("text/event-stream") {
-        return relay_sse(&mut stream, upstream, &names, idle_timeout, session_timeout);
+        if !config.translate_codex_responses {
+            return relay_passthrough_sse(
+                &mut stream,
+                upstream,
+                idle_timeout,
+                session_timeout,
+                &config.real_api_key,
+            );
+        }
+        return relay_sse(
+            &mut stream,
+            upstream,
+            &names,
+            idle_timeout,
+            session_timeout,
+            &config.real_api_key,
+            strict_codex_mcp_only,
+        );
     }
     let mut reply = match read_body(upstream.body, idle_timeout, session_timeout) {
         Ok(body) => body,
         Err(error) => {
             let (status, message) = body_error(&error);
-            return write_bridge_error(&mut stream, status, &message);
+            return write_bridge_error(&mut stream, status, &message, &config.real_api_key);
         }
     };
-    if content_type.contains("application/json")
+    if strict_codex_mcp_only {
+        if let Ok(mut value) = serde_json::from_slice::<Value>(&reply) {
+            if let Err(message) = rewrite_reply_with_policy(&mut value, &names, true) {
+                return write_bridge_error(&mut stream, 502, &message, &config.real_api_key);
+            }
+            reply = serde_json::to_vec(&value).unwrap_or(reply);
+        } else if body_looks_like_sse(&reply) {
+            match rewrite_sse_body(&reply, &names, true) {
+                Ok(rewritten) => reply = rewritten,
+                Err(message) => {
+                    return write_bridge_error(&mut stream, 502, &message, &config.real_api_key);
+                }
+            }
+        } else if upstream.status < 300 && !reply.trim_ascii().is_empty() {
+            return write_bridge_error(
+                &mut stream,
+                502,
+                "the mcp-only model proxy refused an opaque upstream payload",
+                &config.real_api_key,
+            );
+        } else {
+            reply = config
+                .real_api_key
+                .redact(&String::from_utf8_lossy(&reply))
+                .into_bytes();
+        }
+    } else if config.translate_codex_responses
+        && content_type.contains("application/json")
         && let Ok(mut value) = serde_json::from_slice::<Value>(&reply)
     {
         rewrite_reply(&mut value, &names);
         reply = serde_json::to_vec(&value).unwrap_or(reply);
+    }
+    if upstream.status >= 400 {
+        reply = config
+            .real_api_key
+            .redact(&String::from_utf8_lossy(&reply))
+            .into_bytes();
     }
     write_reply(
         &mut stream,
@@ -574,11 +979,28 @@ fn serve(
     )
 }
 
+fn authorized(headers: &[(String, String)], expected: &str) -> bool {
+    headers.iter().any(|(name, value)| {
+        let supplied = if name.eq_ignore_ascii_case("authorization") {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        } else if name.eq_ignore_ascii_case("x-api-key") {
+            Some(value.as_str())
+        } else {
+            None
+        };
+        supplied.is_some_and(|token| {
+            crate::mode::constant_time_eq(token.as_bytes(), expected.as_bytes())
+        })
+    })
+}
+
 fn body_error(error: &BodyError) -> (u16, String) {
     match error {
         BodyError::Idle => (
             504,
-            "the model stopped sending through the run's Responses bridge".to_owned(),
+            "the model stopped sending through the run's model proxy".to_owned(),
         ),
         BodyError::Total => (
             504,
@@ -586,13 +1008,18 @@ fn body_error(error: &BodyError) -> (u16, String) {
         ),
         BodyError::Upstream(error) => (
             502,
-            format!("the model connection failed through the run's Responses bridge: {error}"),
+            format!("the model connection failed through the run's model proxy: {error}"),
         ),
     }
 }
 
-fn write_bridge_error(stream: &mut TcpStream, status: u16, message: &str) -> std::io::Result<()> {
-    let body = json!({"error": {"message": message}}).to_string();
+fn write_bridge_error(
+    stream: &mut TcpStream,
+    status: u16,
+    message: &str,
+    redactor: &Secret,
+) -> std::io::Result<()> {
+    let body = json!({"error": {"message": redactor.redact(message)}}).to_string();
     write_reply(
         stream,
         status,
@@ -696,15 +1123,14 @@ fn read_body(
     Ok(reply)
 }
 
-fn relay_sse(
+fn relay_passthrough_sse(
     stream: &mut TcpStream,
     upstream: Upstream,
-    names: &FlatNames,
     idle: Duration,
     session_timeout: Duration,
+    redactor: &Secret,
 ) -> std::io::Result<()> {
     let mut body = BodyStream::new(upstream.body, idle, session_timeout);
-    let mut pending = Vec::new();
     let mut started = false;
     loop {
         match body.next() {
@@ -718,11 +1144,11 @@ fn relay_sse(
                     )?;
                     started = true;
                 }
-                pending.extend_from_slice(&chunk);
-                while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-                    let line: Vec<u8> = pending.drain(..=end).collect();
-                    let line = String::from_utf8_lossy(&line);
-                    stream.write_all(rewrite_sse_line(&line, names).as_bytes())?;
+                if upstream.status >= 400 {
+                    let redacted = redactor.redact(&String::from_utf8_lossy(&chunk));
+                    stream.write_all(redacted.as_bytes())?;
+                } else {
+                    stream.write_all(&chunk)?;
                 }
                 stream.flush()?;
             }
@@ -735,9 +1161,99 @@ fn relay_sse(
                         &upstream.headers,
                     )?;
                 }
-                if !pending.is_empty() {
-                    let line = String::from_utf8_lossy(&pending);
-                    stream.write_all(rewrite_sse_line(&line, names).as_bytes())?;
+                stream.flush()?;
+                body.finish();
+                return Ok(());
+            }
+            Err(error) => {
+                if !started {
+                    let (status, message) = body_error(&error);
+                    return write_bridge_error(stream, status, &message, redactor);
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn relay_sse(
+    stream: &mut TcpStream,
+    upstream: Upstream,
+    names: &FlatNames,
+    idle: Duration,
+    session_timeout: Duration,
+    redactor: &Secret,
+    strict_mcp_only: bool,
+) -> std::io::Result<()> {
+    let mut body = BodyStream::new(upstream.body, idle, session_timeout);
+    let mut processor = SseEventProcessor::new();
+    let enforce_strict = strict_mcp_only && upstream.status < 300;
+    let mut started = false;
+    loop {
+        match body.next() {
+            Ok(Some(chunk)) => {
+                let events = match processor.push(&chunk, names, enforce_strict) {
+                    Ok(events) => events,
+                    Err(message) => {
+                        if !started {
+                            return write_bridge_error(stream, 502, &message, redactor);
+                        }
+                        return Ok(());
+                    }
+                };
+                for event in events {
+                    if !started {
+                        write_stream_head(
+                            stream,
+                            upstream.status,
+                            status_text(upstream.status),
+                            &upstream.headers,
+                        )?;
+                        started = true;
+                    }
+                    if upstream.status >= 400 {
+                        stream.write_all(redactor.redact(&event).as_bytes())?;
+                    } else {
+                        stream.write_all(event.as_bytes())?;
+                    }
+                }
+                if started {
+                    stream.flush()?;
+                }
+            }
+            Ok(None) => {
+                let events = match processor.finish(names, enforce_strict) {
+                    Ok(events) => events,
+                    Err(message) => {
+                        if !started {
+                            return write_bridge_error(stream, 502, &message, redactor);
+                        }
+                        return Ok(());
+                    }
+                };
+                for event in events {
+                    if !started {
+                        write_stream_head(
+                            stream,
+                            upstream.status,
+                            status_text(upstream.status),
+                            &upstream.headers,
+                        )?;
+                        started = true;
+                    }
+                    if upstream.status >= 400 {
+                        stream.write_all(redactor.redact(&event).as_bytes())?;
+                    } else {
+                        stream.write_all(event.as_bytes())?;
+                    }
+                }
+                if !started {
+                    write_stream_head(
+                        stream,
+                        upstream.status,
+                        status_text(upstream.status),
+                        &upstream.headers,
+                    )?;
                 }
                 stream.flush()?;
                 body.finish();
@@ -746,7 +1262,7 @@ fn relay_sse(
             Err(error) => {
                 if !started {
                     let (status, message) = body_error(&error);
-                    return write_bridge_error(stream, status, &message);
+                    return write_bridge_error(stream, status, &message, redactor);
                 }
                 // The status and some bytes are already on the wire; closing the
                 // connection is the only truthful signal left.
@@ -788,6 +1304,8 @@ fn forward(
     headers: &[(String, String)],
     body: Vec<u8>,
     session_timeout: Duration,
+    real_api_key: &Secret,
+    protocol: Protocol,
 ) -> Result<Upstream, String> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(session_timeout))
@@ -797,6 +1315,7 @@ fn forward(
         .timeout_recv_response(Some(session_timeout))
         .timeout_recv_body(Some(session_timeout))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
         .new_agent();
     let response = if method.eq_ignore_ascii_case("GET") {
@@ -805,6 +1324,15 @@ fn forward(
             if forward_request_header(name) {
                 request = request.header(name.as_str(), value.as_str());
             }
+        }
+        if !real_api_key.expose().is_empty() {
+            request = match protocol {
+                Protocol::AnthropicMessages => request.header("x-api-key", real_api_key.expose()),
+                Protocol::ChatCompletions | Protocol::Responses => request.header(
+                    "authorization",
+                    format!("Bearer {}", real_api_key.expose()),
+                ),
+            };
         }
         request
             .header("accept-encoding", "identity")
@@ -816,6 +1344,15 @@ fn forward(
             if forward_request_header(name) {
                 request = request.header(name.as_str(), value.as_str());
             }
+        }
+        if !real_api_key.expose().is_empty() {
+            request = match protocol {
+                Protocol::AnthropicMessages => request.header("x-api-key", real_api_key.expose()),
+                Protocol::ChatCompletions | Protocol::Responses => request.header(
+                    "authorization",
+                    format!("Bearer {}", real_api_key.expose()),
+                ),
+            };
         }
         // Keep the upstream body readable without a second decoder, so a rewritten
         // stream is the same bytes the endpoint sent.
@@ -848,6 +1385,8 @@ fn forward_request_header(name: &str) -> bool {
             | "transfer-encoding"
             | "connection"
             | "accept-encoding"
+            | "authorization"
+            | "x-api-key"
             | "keep-alive"
             | "proxy-connection"
             | "upgrade"
@@ -1295,6 +1834,68 @@ mod tests {
         );
         assert!(!names.contains_key("request_user_input"));
         assert!(!names.contains_key("mcp__gewu_forgejo__request_user_input"));
+    }
+
+    #[test]
+    fn mcp_only_response_validation_rejects_json_and_sse_local_calls() {
+        let mut request = codex_request();
+        let names = flatten_request_with_policy(&mut request, true);
+        let mut json_reply = json!({
+            "output": [{"type":"function_call","name":"exec_command"}]
+        });
+        assert!(rewrite_reply_with_policy(&mut json_reply, &names, true).is_err());
+        let line = "data: {\"output\":[{\"type\":\"function_call\",\"name\":\"exec_command\"}]}\n\n";
+        assert!(rewrite_sse_body(line.as_bytes(), &names, true).is_err());
+    }
+
+    #[test]
+    fn strict_sse_processor_reassembles_multiline_events_and_fails_closed() {
+        let mut request = codex_request();
+        let names = flatten_request_with_policy(&mut request, true);
+
+        // Multi-line split unauthorized call across LF, CRLF, and standalone CR must fail closed.
+        for sep in ["\n", "\r\n", "\r"] {
+            let split_bad = format!(
+                "event: response.output_item.added{sep}data: {{\"type\":\"response.output_item.added\",\"item\":{sep}data: {{\"type\":\"function_call\",\"name\":\"exec_command\",\"call_id\":\"c1\"}}}}{sep}{sep}"
+            );
+            let err = rewrite_sse_body(split_bad.as_bytes(), &names, true)
+                .expect_err("split unauthorized SSE must fail closed");
+            assert!(err.contains("blocked unauthorized tool call"), "{err}");
+        }
+
+        // Unparseable JSON and non-SSE garbage lines must fail closed under strict mode.
+        assert!(rewrite_sse_body(b"data: {broken\n\n", &names, true).is_err());
+        assert!(rewrite_sse_body(b"not-a-valid-sse-line\n\n", &names, true).is_err());
+
+        // Multi-line split allowed MCP tool call must reassemble and restore namespace cleanly.
+        let split_ok = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":\n",
+            "data: {\"type\":\"function_call\",\"name\":\"mcp__gewu_forgejo__forgejo_list_assigned_issues\",\"arguments\":\"{}\",\"call_id\":\"c2\"}}\n",
+            "\n",
+            "data: [DONE]\n\n"
+        );
+        let ok = String::from_utf8(
+            rewrite_sse_body(split_ok.as_bytes(), &names, true).expect("allowed split SSE"),
+        )
+        .expect("utf8");
+        assert!(ok.contains("event: response.output_item.done\n"), "{ok}");
+        assert!(ok.contains("\"namespace\":\"mcp__gewu_forgejo\""), "{ok}");
+        assert!(ok.contains("\"name\":\"forgejo_list_assigned_issues\""), "{ok}");
+        assert!(ok.ends_with("data: [DONE]\n\n"), "{ok}");
+    }
+
+    #[test]
+    fn mcp_only_flattening_drops_every_non_namespaced_tool() {
+        let mut body = codex_request();
+        let names = flatten_request_with_policy(&mut body, true);
+        let tools = body["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(
+            tools[0]["name"],
+            "mcp__gewu_forgejo__forgejo_list_assigned_issues"
+        );
+        assert!(!names.contains_key("exec_command"));
     }
 
     #[test]

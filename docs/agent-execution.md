@@ -54,11 +54,23 @@ The person's started/stopped choice is stored in `multiverse.toml`. `Start` reco
 and the engine tries a run; `Stop` clears it and ends the run in flight. When a run
 ends, for any reason, and the agent is still started, the next one is scheduled:
 
-- a run that succeeded, or ran at least 60 seconds, waits **5 seconds**;
-- a successful run that found no work, or a warned run, waits the **20 second** watch
-  interval (a warning is not a verified success);
-- a quick failure waits **10 seconds**, doubling with each consecutive quick failure,
-  capped at **5 minutes** (10, 20, 40, 80, 160, 300, 300 …).
+- a successful run waits **5 seconds** while it is making distinct forward progress;
+- a successful run that found no work, or a warned run, waits the configured watch
+  interval (20 seconds by default; a warning is not a verified success);
+- every failed, timed-out or refused run waits **10 seconds**, doubling with each
+  consecutive failure, capped at **5 minutes** (10, 20, 40, 80, 160, 300, 300 …).
+  Running for 60 seconds no longer bypasses this failure backoff.
+
+Autonomous anti-spin scheduling uses durable run facts and the Forgejo MCP ledger.
+Verified pushes, opened/updated pull requests and accepted non-comment state mutations
+(including APPROVE/REQUEST_CHANGES reviews) reset the stagnant streak. COMMENT-only
+reviews do not count as forward progress. The first non-forward autonomous success keeps the normal 5-second restart cadence;
+subsequent consecutive non-forward repeats back off 30, 60, 120 and 300 seconds, even
+when comment targets alternate or comments alternate with COMMENT reviews. Event-only roles park after the third
+consecutive non-forward run until a fresh event or manual Start. More than eight
+consecutive autonomous runs without `NoWork` or an external wake enters the same
+30/60/120/300-second cooldown. `NoWork`, Start, Stop, a matching webhook and operator
+steering reset these streaks immediately.
 
 Before a run the engine checks, in order, that there is a model address, name and key,
 a non-empty instruction, a running Forgejo whose first setup has returned the
@@ -112,7 +124,15 @@ and at least one repository is cloned into its workspace. Otherwise the run decl
 its arguments.
 
 `shell` takes one argument, `command`, and runs it with the workspace as its working
-directory. The Forgejo tools take a repository (`owner/name`), an issue or pull-request
+directory. A role may instead set `workspace_access = "read-only"`: Landlock grants
+only read/execute rights on the workspace, namespace mounts are read-only, and
+`GIT_OPTIONAL_LOCKS=0` keeps `git status`, `git diff` and `git log` usable. A custom
+`hydrate_cmd` inherits that same read-only rule. Setting `tool_profile = "mcp-only"`
+also forces read-only workspace access and removes the built-in shell declaration;
+a model-requested shell call receives a policy refusal. Native harnesses apply their
+own matching restrictions while keeping configured MCP servers available.
+
+The Forgejo tools take a repository (`owner/name`), an issue or pull-request
 number, and a title, body or comment as the act needs. They may only use the agent's
 cloned repositories; anything else is refused with one sentence naming the ones it may
 use. Their authority is deliberately narrow:
@@ -152,7 +172,7 @@ model as one bounded sentence naming the class and status, never the raw reply b
 
 ## The model exchange
 
-A run posts one request per turn to the one model address — directly, with no relay —
+A built-in run posts one request per turn to the one model address — directly, with no relay —
 carrying the model id in the body and the key in the `Authorization` header. The
 request shape is the OpenAI-compatible chat-completions shape: a `model`, the
 `messages` so far, and the declared `tools`. The exchange is **not streamed**: one

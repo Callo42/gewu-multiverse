@@ -231,6 +231,10 @@ pub struct ConfigureCli {
     pub program: Option<String>,
     /// Codex sandbox mode (`native` or `full-access`).
     pub codex_sandbox: Option<String>,
+    /// Kernel-enforced workspace access (`read-write` or `read-only`).
+    pub workspace_access: Option<String>,
+    /// Local-tool profile (`default` or `mcp-only`).
+    pub tool_profile: Option<String>,
     /// Path to markdown file to write as the target agent's `instruction.md`.
     pub instruction_file: Option<PathBuf>,
     /// Wake mode (`periodic`, `event`, or `hybrid`). Applies to `--agent` or global default.
@@ -289,6 +293,8 @@ impl ConfigureCli {
             || self.remove_agent.is_some()
             || self.program.is_some()
             || self.codex_sandbox.is_some()
+            || self.workspace_access.is_some()
+            || self.tool_profile.is_some()
             || self.instruction_file.is_some()
             || self.wake_mode.is_some()
             || self.wake_interval.is_some()
@@ -327,6 +333,8 @@ impl ConfigureCli {
             || self.agent.is_some()
             || self.program.is_some()
             || self.codex_sandbox.is_some()
+            || self.workspace_access.is_some()
+            || self.tool_profile.is_some()
             || self.instruction_file.is_some()
             || self.wake_mode.is_some()
             || self.wake_interval.is_some()
@@ -387,7 +395,7 @@ Options:
                     --api-key-file <file> | --api-key-stdin
                     --agents <count> | --add-agent | --add-role <name> | --remove-agent <name>
                     [--agent <name>] [--program <builtin|pi|codex|dsh|opencode>]
-                    [--codex-sandbox <native|full-access>] [--instruction-file <file>]
+                    [--codex-sandbox <native|full-access>] [--workspace-access <read-write|read-only>] [--tool-profile <default|mcp-only>] [--instruction-file <file>]
                     [--wake-mode <periodic|event|hybrid>] [--wake-interval <secs>]
                     [--context-mode <none|self>] [--context-view <open_pulls|unassigned_issues>]
                     [--context-repo <repo>] [--context-label <label>] [--hydrate-cmd <cmd>]
@@ -668,6 +676,18 @@ where
                     return Err("--codex-sandbox was given twice".to_owned());
                 }
                 cfg.codex_sandbox = Some(string_after(&mut args, "--codex-sandbox")?);
+            }
+            "--workspace-access" => {
+                if cfg.workspace_access.is_some() {
+                    return Err("--workspace-access was given twice".to_owned());
+                }
+                cfg.workspace_access = Some(string_after(&mut args, "--workspace-access")?);
+            }
+            "--tool-profile" => {
+                if cfg.tool_profile.is_some() {
+                    return Err("--tool-profile was given twice".to_owned());
+                }
+                cfg.tool_profile = Some(string_after(&mut args, "--tool-profile")?);
             }
             "--instruction-file" => {
                 if cfg.instruction_file.is_some() {

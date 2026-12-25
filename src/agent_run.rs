@@ -2372,6 +2372,8 @@ fn run(plan: &RunPlan, run_dir: &Path, transcript: &mut Transcript, log: &mut Ru
     };
     shell.external_env = role_plan.env.clone();
     shell.external_secrets = external_secrets.clone();
+    shell.workspace_read_only = role_plan.workspace_read_only;
+    shell.mcp_only = role_plan.tool_profile == "mcp-only";
     // A plan promised a boundary this layout cannot keep. The marker and the
     // rewritten plan are already on disk, so the engine's board stops claiming it;
     // no command runs before the person sees that (B9-R-R).
@@ -2393,8 +2395,13 @@ fn run(plan: &RunPlan, run_dir: &Path, transcript: &mut Transcript, log: &mut Ru
     }
 
     // Mechanical per-wake context reconstruction (no-op when `mode == None` and no
-    // views/hydrate_cmd are configured, keeping legacy prompts verbatim).
-    let hydrated_instruction = if let Some(ctx_cfg) = role_plan.context.as_ref() {
+    // views/hydrate_cmd or hardening profile are configured, keeping legacy prompts verbatim).
+    let fallback_context = crate::engine::settings::RoleContextConfig::default();
+    let ctx_cfg = role_plan.context.as_ref().unwrap_or(&fallback_context);
+    let hydrated_instruction = if role_plan.context.is_some()
+        || role_plan.workspace_read_only
+        || role_plan.tool_profile == "mcp-only"
+    {
         let fj_ctx = crate::run::read_forgejo_context(run_dir);
         let fj_tok = credentials::forgejo_agent_token(&plan.credentials, &plan.agent).ok();
         let hydrated = crate::context_hydrate::hydrate(
@@ -2411,6 +2418,8 @@ fn run(plan: &RunPlan, run_dir: &Path, transcript: &mut Transcript, log: &mut Ru
                 redactor: &secret,
                 sandbox: crate::context_hydrate::HydrateSandbox {
                     method: shell.method,
+                    workspace_read_only: role_plan.workspace_read_only,
+                    tool_profile: &role_plan.tool_profile,
                     workspace: &shell.workspace,
                     hide: &shell.hide,
                     temp: shell.temp.as_deref(),
@@ -2667,7 +2676,11 @@ fn model_loop(
         .as_ref()
         .map(|f| f.permissions().clone())
         .unwrap_or_default();
-    let declared_tools = model::tools_with_permissions(forgejo.is_some(), &permissions, shell.method);
+    let mut declared_tools =
+        model::tools_with_permissions(forgejo.is_some(), &permissions, shell.method);
+    if shell.mcp_only {
+        declared_tools.retain(|tool| tool.function.name != model::SHELL_TOOL);
+    }
     let deadline = Instant::now() + Duration::from_secs(plan.timeout_secs);
     let mut turn: u32 = 0;
     // What the run's own tool results prove about its outcome, so a positive
@@ -2926,6 +2939,17 @@ fn run_model_tool(
     if call.function.name != model::SHELL_TOOL {
         return refuse_undeclared_tool(call, turn, index, plan, forgejo_declared, transcript, log);
     }
+    if shell.mcp_only {
+        return refuse_tool_call(
+            &call.function.name,
+            "the mcp-only tool profile does not permit local shell execution",
+            turn,
+            index,
+            &plan.workspace.display().to_string(),
+            transcript,
+            log,
+        );
+    }
     let workspace = plan.workspace.display().to_string();
     let command = match tool_command(call) {
         Ok(command) => command,
@@ -3150,13 +3174,18 @@ fn run_forgejo_tool(
     };
     match &outcome {
         Ok(reply) => {
+            let recorded_outcome = if call.function.name == forgejo_tools::REVIEW_PULL_REQUEST {
+                log.secret().redact(&reply.text)
+            } else {
+                "ok".to_owned()
+            };
             if let Err(error) = transcript.append(&Record::forgejo_result_with_branch(
                 turn,
                 index,
                 &call.function.name,
                 record_repository.as_deref(),
                 record_number,
-                "ok",
+                &recorded_outcome,
                 reply.url.as_deref(),
                 reply.action,
                 reply.branch.as_deref(),
@@ -3295,6 +3324,8 @@ struct ToolOutcome {
 /// the directory is the last thing the run does with it, on success or failure.
 struct Shell {
     method: crate::confinement::Method,
+    workspace_read_only: bool,
+    mcp_only: bool,
     /// The run directory whose records name this shell's process group, so a
     /// later start can find it after the supervisor is gone.
     run_dir: std::path::PathBuf,
@@ -3437,6 +3468,8 @@ impl Shell {
             };
             return Ok(Self {
                 method,
+                workspace_read_only: false,
+                mcp_only: false,
                 run_dir: run_dir.to_path_buf(),
                 workspace,
                 hide: Vec::new(),
@@ -3496,6 +3529,8 @@ impl Shell {
         };
         Ok(Self {
             method,
+            workspace_read_only: false,
+            mcp_only: false,
             run_dir: run_dir.to_path_buf(),
             workspace,
             hide,
@@ -3662,6 +3697,11 @@ fn run_shell(
     // `GitProxy` configured in `GIT_CONFIG_GLOBAL`; the raw Forgejo token is never
     // placed in `askpass.toml`, `GEWU_GIT_CREDENTIALS`, or any sandbox-readable file.
     child_command.env("GIT_TERMINAL_PROMPT", "0");
+    if shell.workspace_read_only {
+        child_command
+            .env(crate::confinement::ENV_WORKSPACE_READ_ONLY, "1")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+    }
     if let Some(git_cfg) = shell.git_config.as_ref() {
         child_command.env("GIT_CONFIG_GLOBAL", git_cfg);
     }
@@ -5635,6 +5675,117 @@ mod tests {
             ending_with_evidence("The requested change is complete.", &evidence),
             RunEnding::Refused
         );
+    }
+
+    #[test]
+    fn built_in_review_verdicts_flow_into_canonical_forward_progress() {
+        use crate::test_stub::{Route, Stub, StubReply};
+        let root = crate::test_support::scratch_root("built-in-review-progress");
+        let workspace = root.join("workspace");
+        let clone = workspace.join("repo");
+        std::fs::create_dir_all(&clone).expect("clone");
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let stub = Stub::start_routed(vec![
+            Route::new("GET", "/api/v1/user", StubReply::json("{\"login\":\"reviewer\"}")),
+            Route::new(
+                "GET",
+                "/api/v1/repos/team/repo/pulls/7",
+                StubReply::json(
+                    serde_json::json!({
+                        "number": 7,
+                        "title": "Review target",
+                        "state": "open",
+                        "html_url": "http://127.0.0.1/team/repo/pulls/7",
+                        "head": {"ref":"topic","sha":"sha-head","repo":{"full_name":"team/repo"}},
+                        "base": {"ref":"main","repo":{"full_name":"team/repo"}},
+                        "user": {"login":"coder"}
+                    })
+                    .to_string(),
+                ),
+            ),
+            Route::new(
+                "POST",
+                "/api/v1/repos/team/repo/pulls/7/reviews",
+                StubReply::json(
+                    serde_json::json!({
+                        "id": 1,
+                        "state": "COMMENT",
+                        "body": "review",
+                        "user": {"login":"reviewer"},
+                        "commit_id": "sha-head",
+                        "html_url": "http://127.0.0.1/team/repo/pulls/7#review-1"
+                    })
+                    .to_string(),
+                ),
+            ),
+        ]);
+        let url = stub.url().replace("/v1/chat/completions", "");
+        for (event, expected_mutations, expected_forward) in [
+            ("APPROVE", 1, true),
+            ("REQUEST_CHANGES", 1, true),
+            ("COMMENT", 0, false),
+        ] {
+            let run_dir = root.join(format!("run-{event}"));
+            std::fs::create_dir_all(&run_dir).expect("run dir");
+            let mut transcript = crate::transcript::Transcript::open(&run_dir).expect("transcript");
+            let mut log = RunLog::open(&run_dir).expect("run log");
+            let mut tools = crate::forgejo_tools::ForgejoTools::new(
+                crate::run::RunForgejo {
+                    url: url.clone(),
+                    login: "reviewer".to_owned(),
+                    repositories: vec![crate::run::RunForgejoRepository {
+                        full_name: "team/repo".to_owned(),
+                        directory: "repo".to_owned(),
+                    }],
+                },
+                &workspace,
+                "reviewer",
+                Secret::new("fixture-token"),
+            )
+            .with_permissions(crate::engine::settings::RolePermissions {
+                review: true,
+                ..crate::engine::settings::RolePermissions::default()
+            });
+            let call = crate::model::ToolCall {
+                id: format!("call-{event}"),
+                kind: "function".to_owned(),
+                function: crate::model::FunctionCall {
+                    name: crate::forgejo_tools::REVIEW_PULL_REQUEST.to_owned(),
+                    arguments: serde_json::json!({
+                        "repository": "team/repo",
+                        "number": 7,
+                        "event": event,
+                        "body": "review body"
+                    })
+                    .to_string(),
+                },
+            };
+            run_forgejo_tool(
+                &call,
+                1,
+                1,
+                &mut tools,
+                &mut transcript,
+                &mut log,
+                &mut RunEvidence::default(),
+            )
+            .expect("review call");
+            let facts = crate::run::facts_from_records(&run_dir);
+            assert_eq!(facts.state_mutations, expected_mutations, "{event}");
+            crate::run::write_facts(&run_dir, &facts).expect("write facts");
+            assert_eq!(
+                crate::engine::work_progress_signature(&run_dir).forward,
+                expected_forward,
+                "{event}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

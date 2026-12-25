@@ -46,7 +46,7 @@ struct NativeFiles {
     mcp_state: Option<PathBuf>,
     mcp_socket: Option<PathBuf>,
     mcp_cookie: Option<PathBuf>,
-    /// The run-private Responses bridge Codex should use, when one is running.
+    /// The authenticated supervisor ModelProxy URL used by every native harness.
     model_url: Option<String>,
     /// The one-model catalog that keeps Codex on direct, plain-function tools.
     model_catalog: Option<PathBuf>,
@@ -337,7 +337,7 @@ fn start_opencode_server(
     let body = json!({"config": {
         "type": "local",
         "command": mcp_cmd,
-        "codemode": true,
+        "codemode": role_plan.tool_profile != "mcp-only",
         "timeout": {"startup": 20000, "catalog": 20000, "execution": 120000}
     }});
     let added = http
@@ -931,6 +931,23 @@ pub(super) fn run(
         }
     }
 
+    let model_proxy = match crate::model_proxy::ModelProxy::start_secure(
+        &native.base_url,
+        Duration::from_secs(plan.timeout_secs.max(1)),
+        crate::model_proxy::IDLE_TIMEOUT,
+        secret.clone(),
+        protocol,
+        program == Program::Codex && protocol == Protocol::Responses,
+        role_plan.tool_profile == "mcp-only",
+    ) {
+        Ok(proxy) => proxy,
+        Err(reason) => return RunEnd::failed(reason),
+    };
+    let redacted_secret = secret
+        .clone()
+        .with_extra_redactions([Secret::new(model_proxy.proxy_secret().to_owned())]);
+    let secret = &redacted_secret;
+    let proxy_key = model_proxy.proxy_secret().to_owned();
     let mut files = match prepare_files(
         plan,
         native,
@@ -940,10 +957,13 @@ pub(super) fn run(
         protocol,
         shell,
         temp,
+        &proxy_key,
     ) {
         Ok(files) => files,
         Err(reason) => return RunEnd::failed(reason),
     };
+    files.model_url = Some(model_proxy.url());
+    log.line("model transport: authenticated supervisor proxy");
     log.line(&format!(
         "native program: {} {} at {}",
         program.label(),
@@ -983,25 +1003,6 @@ pub(super) fn run(
         }
     }
 
-    // Codex declares MCP tools inside the Responses `namespace` extension. The
-    // bridge makes the same tools plain functions on the wire and restores the
-    // namespace on the reply, so the connection needs only the plain protocol.
-    let model_proxy = if program == Program::Codex && protocol == Protocol::Responses {
-        match crate::model_proxy::ModelProxy::start(
-            &native.base_url,
-            Duration::from_secs(plan.timeout_secs.max(1)),
-            crate::model_proxy::IDLE_TIMEOUT,
-        ) {
-            Ok(proxy) => {
-                files.model_url = Some(proxy.url());
-                log.line("Responses bridge: plain function tools");
-                Some(proxy)
-            }
-            Err(reason) => return RunEnd::failed(reason),
-        }
-    } else {
-        None
-    };
     let _model_proxy = model_proxy;
 
     // Codex reads model metadata by id; a known id can select Responses Lite or
@@ -1009,7 +1010,12 @@ pub(super) fn run(
     // catalog keeps Codex's own instructions but pins the tool surface to direct
     // function tools, which is the surface the bridge presents.
     if program == Program::Codex && protocol == Protocol::Responses {
-        match write_codex_catalog(&files, &native.model, native.vision) {
+        match write_codex_catalog(
+            &files,
+            &native.model,
+            native.vision,
+            role_plan.tool_profile == "mcp-only",
+        ) {
             Ok(Some(path)) => {
                 files.model_catalog = Some(path);
                 log.line("Codex model metadata: direct function tools");
@@ -1020,8 +1026,8 @@ pub(super) fn run(
     }
 
     let workspace_before = crate::workspace::snapshot_workspace(&plan.workspace);
-    let (mut argv, envs, config_note) = match build_launch(plan, native, program, protocol, &files)
-    {
+    let (mut argv, envs, config_note) =
+        match build_launch(plan, native, role_plan, program, protocol, &files) {
         Ok(launch) => launch,
         Err(reason) => return RunEnd::failed(reason),
     };
@@ -1085,6 +1091,7 @@ pub(super) fn run(
         &spec,
         &json!({
             "workspace": plan.workspace.display().to_string(),
+            "workspace_read_only": role_plan.workspace_read_only,
             "program": argv.first().cloned().unwrap_or_default(),
             "args": argv.iter().skip(1).cloned().collect::<Vec<_>>(),
             "read": read_paths,
@@ -1146,6 +1153,9 @@ pub(super) fn run(
     }
     for (key, value) in envs {
         command.env(key, value);
+    }
+    if role_plan.workspace_read_only {
+        command.env("GIT_OPTIONAL_LOCKS", "0");
     }
     if let Some(password) = opencode_password.as_deref() {
         command.env("OPENCODE_PASSWORD", password);
@@ -1737,7 +1747,7 @@ fn decide_native_ending(base: RunEnding, state: &NativeState) -> RunEnding {
 /// Prepare all private native files for one harness.
 #[allow(clippy::too_many_arguments)]
 fn prepare_files(
-    plan: &crate::run::RunPlan,
+    _plan: &crate::run::RunPlan,
     native: &NativePlan,
     role_plan: &crate::run::RoleRunPlan,
     external_secrets: &BTreeMap<String, Secret>,
@@ -1745,6 +1755,7 @@ fn prepare_files(
     _protocol: Protocol,
     shell: &Shell,
     temp: &Path,
+    proxy_key: &str,
 ) -> Result<NativeFiles, String> {
     let temp_canon = std::fs::canonicalize(temp).unwrap_or_else(|_| temp.to_path_buf());
     let root = temp_canon.join("native");
@@ -1763,7 +1774,7 @@ fn prepare_files(
     }
     // Keep model.key and .gitconfig in Landlock read-only `ro_dir` (never in writable `root`).
     let key = ro_dir.join("model.key");
-    crate::mode::write_private_nofollow_under(&temp_canon, &key, plan_key(plan)?.as_bytes())
+    crate::mode::write_private_nofollow_under(&temp_canon, &key, proxy_key.as_bytes())
         .map_err(|error| format!("the run's key file cannot be written: {error}"))?;
     let _ = crate::mode::write_private_nofollow_under(&temp_canon, ro_dir.join(".gitconfig"), b"");
     let exe = std::env::current_exe()
@@ -1805,13 +1816,6 @@ fn prepare_files(
         role_mcp_servers,
         permissions,
     })
-}
-
-/// The resolved key for this exact agent.
-fn plan_key(plan: &crate::run::RunPlan) -> Result<String, String> {
-    credentials::model_key(&plan.credentials, &plan.agent)
-        .map(|secret| secret.expose().to_owned())
-        .map_err(|error| error.to_string())
 }
 
 /// Per-launch request/retry settings that fit inside the session deadline.
@@ -1863,6 +1867,7 @@ fn write_codex_catalog(
     files: &NativeFiles,
     model: &str,
     vision: bool,
+    mcp_only: bool,
 ) -> Result<Option<PathBuf>, String> {
     let home = files.root.join("codex");
     std::fs::create_dir_all(&home)
@@ -1913,9 +1918,20 @@ fn write_codex_catalog(
         ("priority", Value::from(1)),
         (
             "apply_patch_tool_type",
-            Value::String("freeform".to_owned()),
+            if mcp_only {
+                Value::Null
+            } else {
+                Value::String("freeform".to_owned())
+            },
         ),
-        ("shell_type", Value::String("unified_exec".to_owned())),
+        (
+            "shell_type",
+            if mcp_only {
+                Value::Null
+            } else {
+                Value::String("unified_exec".to_owned())
+            },
+        ),
         ("web_search_tool_type", Value::String("text".to_owned())),
         ("supports_search_tool", Value::Bool(false)),
         ("supports_reasoning_summary_parameter", Value::Bool(false)),
@@ -1967,6 +1983,7 @@ fn write_codex_catalog(
 fn build_launch(
     plan: &crate::run::RunPlan,
     native: &NativePlan,
+    role_plan: &crate::run::RoleRunPlan,
     program: Program,
     protocol: Protocol,
     files: &NativeFiles,
@@ -2004,7 +2021,7 @@ fn build_launch(
             let models = json!({
                 "providers": {
                     "gewu": {
-                        "baseUrl": native.base_url,
+                        "baseUrl": files.model_url.as_deref().unwrap_or(&native.base_url),
                         "api": api,
                         "apiKey": format!("!{} --print-native-key {}", files.key_helper.display(), files.key.display()),
                         "models": [{"id": model, "name": model, "input": pi_input}]
@@ -2045,6 +2062,9 @@ fn build_launch(
             }
             envs.push(("PI_CODING_AGENT_DIR".to_owned(), dir.display().to_string()));
             envs.push(("PI_OFFLINE".to_owned(), "1".to_owned()));
+            if role_plan.tool_profile == "mcp-only" {
+                args.push("--no-builtin-tools".to_owned());
+            }
             args.extend([
                 "--mode".to_owned(),
                 "json".to_owned(),
@@ -2071,6 +2091,8 @@ fn build_launch(
             let _ = crate::mode::set_mode(&dir, crate::mode::PRIVATE_DIR_MODE);
             let sandbox = if native.codex_sandbox == "full-access" {
                 "danger-full-access"
+            } else if role_plan.workspace_read_only {
+                "read-only"
             } else {
                 "workspace-write"
             };
@@ -2090,10 +2112,13 @@ fn build_launch(
                 })
                 .unwrap_or_default();
             let mut config = format!(
-                "{}model = {}\nmodel_provider = \"gewu\"\napproval_policy = \"never\"\nsandbox_mode = {}\nweb_search = \"disabled\"\n\n[sandbox_workspace_write]\nnetwork_access = true\n\n[features]\nplugins = false\nrecommended_plugins = false\nmulti_agent = false\ntool_call_mcp_elicitation = false\n\n[model_providers.gewu]\nname = \"gewu\"\nbase_url = {}\nwire_api = \"responses\"\nrequest_max_retries = 2\nstream_max_retries = 2\nstream_idle_timeout_ms = {}\n\n[model_providers.gewu.auth]\ncommand = {}\nargs = [\"--print-native-key\", {}]\n",
+                "{}model = {}\nmodel_provider = \"gewu\"\napproval_policy = \"never\"\nsandbox_mode = {}\nweb_search = \"disabled\"\n\n[sandbox_workspace_write]\nnetwork_access = true\n\n[features]\n{}plugins = false\nrecommended_plugins = false\nmulti_agent = false\ntool_call_mcp_elicitation = false\n\n[model_providers.gewu]\nname = \"gewu\"\nbase_url = {}\nwire_api = \"responses\"\nrequest_max_retries = 2\nstream_max_retries = 2\nstream_idle_timeout_ms = {}\n\n[model_providers.gewu.auth]\ncommand = {}\nargs = [\"--print-native-key\", {}]\n",
                 catalog,
                 toml_string(&model),
                 toml_string(sandbox),
+                crate::harness_runtime::codex_mcp_only_feature_flags(
+                    role_plan.tool_profile == "mcp-only",
+                ),
                 toml_string(base_url),
                 budget.request_ms,
                 toml_string(&files.key_helper.display().to_string()),
@@ -2166,7 +2191,7 @@ fn build_launch(
                 "- id: agent-default-model\n  config:\n    provider: gewu\n    model: {}\n- id: llm-pi-ai\n  config:\n    providers:\n      gewu:\n        apiKeyEnv: GEWU_NATIVE_KEY\n        api: {}\n        baseURL: {}\n        timeoutMs: {}\n        streamIdleTimeoutMs: {}\n        retryPolicy:\n          mode: normal\n          maxRetries: 2\n          backoff:\n            initialDelayMs: {}\n            maxDelayMs: {}\n        models:\n          - id: {}\n            input: {}\n{}- id: session-title-llm\n  disabled: true\n- id: user-questions\n  disabled: true\n- id: tool-plugin-manager\n  disabled: true\n",
                 yaml(&model),
                 yaml(api),
-                yaml(&native.base_url),
+                yaml(files.model_url.as_deref().unwrap_or(&native.base_url)),
                 budget.request_ms,
                 budget.request_ms,
                 budget.retry_delay_ms,
@@ -2174,6 +2199,12 @@ fn build_launch(
                 yaml(&model),
                 dsh_input,
                 attachment_overlay
+            );
+            overlay.insert_str(
+                0,
+                &crate::harness_runtime::dsh_hardening_overlay(
+                    role_plan.tool_profile == "mcp-only",
+                ),
             );
             if let Some((exe, mcp_args)) = mcp.as_ref() {
                 overlay.push_str(&format!(
@@ -2211,7 +2242,12 @@ fn build_launch(
             envs.push(("DSH_HOME".to_owned(), dir.display().to_string()));
             envs.push((
                 "DSH_PERMISSION_MODE".to_owned(),
-                "workspace-write".to_owned(),
+                if role_plan.workspace_read_only {
+                    "read-only"
+                } else {
+                    "workspace-write"
+                }
+                .to_owned(),
             ));
             args.extend([
                 "--profile".to_owned(),
@@ -2243,7 +2279,7 @@ fn build_launch(
                         "npm": npm,
                         "name": "gewu",
                         "options": {
-                            "baseURL": native.base_url,
+                            "baseURL": files.model_url.as_deref().unwrap_or(&native.base_url),
                             "apiKey": format!("{{file:{}}}", files.key.display()),
                             "timeout": opencode_request_ms(plan.timeout_secs),
                             "maxRetries": 2
@@ -2281,6 +2317,11 @@ fn build_launch(
             if !oc_mcp.is_empty() {
                 config["mcp"] = Value::Object(oc_mcp);
             }
+            crate::harness_runtime::apply_opencode_tool_policy(
+                &mut config,
+                role_plan.tool_profile == "mcp-only",
+                &files.role_mcp_servers,
+            );
             write_json(&cfg.join("opencode.json"), &config)?;
             for skill in &files.skills {
                 let Some(name) = skill.file_name() else {
@@ -2521,7 +2562,11 @@ fn apply_ledger_dir(dir: &Path, transcript: &mut Transcript, state: &mut NativeS
             tool,
             repository,
             number,
-            if ok { "ok" } else { outcome },
+            if ok && !tool.ends_with(crate::forgejo_tools::REVIEW_PULL_REQUEST) {
+                "ok"
+            } else {
+                outcome
+            },
             url,
             action,
             branch,
@@ -3134,6 +3179,32 @@ mod native_proof_tests {
     }
 
     #[test]
+    fn native_ledger_preserves_mutation_and_review_verdict_facts() {
+        let root = crate::test_support::scratch_root("ledger-mutations");
+        let run_dir = root.join("run-1700000000011-0001");
+        let state_dir = root.join("mcp-state");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let records = [
+            json!({"tool":crate::forgejo_tools::CREATE_ISSUE,"repository":"team/repo","number":9,"ok":true,"accepted":true,"write":true,"action":"created_issue","outcome":"created team/repo#9"}),
+            json!({"tool":crate::forgejo_tools::REVIEW_PULL_REQUEST,"repository":"team/repo","number":4,"ok":true,"accepted":true,"write":true,"action":"reviewed","outcome":"reviewed team/repo#4 (COMMENT)"}),
+            json!({"tool":crate::forgejo_tools::REVIEW_PULL_REQUEST,"repository":"team/repo","number":4,"ok":true,"accepted":true,"write":true,"action":"reviewed","outcome":"reviewed team/repo#4 (APPROVED)"}),
+        ];
+        let text = records
+            .iter()
+            .map(|record| record.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(state_dir.join("calls.jsonl"), format!("{text}\n")).expect("ledger");
+        let mut transcript = Transcript::open(&run_dir).expect("transcript");
+        let mut state = NativeState::default();
+        apply_ledger_dir(&state_dir, &mut transcript, &mut state);
+        let facts = crate::run::facts_from_records(&run_dir);
+        assert_eq!(facts.state_mutations, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn r7_native_redaction_covers_json_escaped_and_split_secrets() {
         let secret = Secret::new("sk-runtime-secret-value".to_owned());
         let escaped = serde_json::to_string(secret.expose()).expect("quoted");
@@ -3741,9 +3812,15 @@ mod attempt_replay_tests {
             role_mcp_servers: Vec::new(),
             permissions: crate::engine::settings::RolePermissions::default(),
         };
-        let (argv, _, _) =
-            build_launch(&plan, &native, Program::Codex, Protocol::Responses, &files)
-                .expect("the Codex launch");
+        let (argv, _, _) = build_launch(
+            &plan,
+            &native,
+            &crate::run::RoleRunPlan::default(),
+            Program::Codex,
+            Protocol::Responses,
+            &files,
+        )
+        .expect("the Codex launch");
         let config =
             std::fs::read_to_string(root.join("codex/config.toml")).expect("the Codex config");
         assert!(
@@ -3756,6 +3833,27 @@ mod attempt_replay_tests {
         assert!(config.contains("web_search = \"disabled\""), "{config}");
         assert!(argv.iter().any(|arg| arg == "exec"), "{argv:?}");
         assert_eq!(argv[0], native.program.display().to_string());
+        let hardened = crate::run::RoleRunPlan {
+            workspace_read_only: true,
+            tool_profile: "mcp-only".to_owned(),
+            ..crate::run::RoleRunPlan::default()
+        };
+        let _ = build_launch(
+            &plan,
+            &native,
+            &hardened,
+            Program::Codex,
+            Protocol::Responses,
+            &files,
+        )
+        .expect("MCP-only Codex launch");
+        let config =
+            std::fs::read_to_string(root.join("codex/config.toml")).expect("MCP-only config");
+        let parsed: toml::Value = toml::from_str(&config).expect("Codex config TOML");
+        for flag in ["shell_tool", "unified_exec", "view_image"] {
+            assert_eq!(parsed["features"][flag].as_bool(), Some(false), "{flag}: {parsed}");
+            assert!(parsed["model_providers"]["gewu"]["auth"].get(flag).is_none(), "{flag} leaked into auth: {parsed}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -3796,7 +3894,7 @@ mod attempt_replay_tests {
             role_mcp_servers: Vec::new(),
             permissions: crate::engine::settings::RolePermissions::default(),
         };
-        let path = write_codex_catalog(&files, "gpt-5.6-sol", false)
+        let path = write_codex_catalog(&files, "gpt-5.6-sol", false, false)
             .expect("catalog")
             .expect("one model");
         let catalog: Value =
@@ -3811,13 +3909,24 @@ mod attempt_replay_tests {
             model["model_messages"]["instructions_template"],
             "You are Codex."
         );
-        let path_vis = write_codex_catalog(&files, "gpt-5.6-sol", true)
+        let path_vis = write_codex_catalog(&files, "gpt-5.6-sol", true, false)
             .expect("catalog vision")
             .expect("one model");
         let catalog_vis: Value =
             serde_json::from_slice(&std::fs::read(path_vis).expect("catalog file")).expect("json");
         assert_eq!(
             catalog_vis["models"][0]["input_modalities"],
+            json!(["text", "image"])
+        );
+        let path_mcp = write_codex_catalog(&files, "gpt-5.6-sol", true, true)
+            .expect("MCP-only catalog")
+            .expect("one model");
+        let catalog_mcp: Value =
+            serde_json::from_slice(&std::fs::read(path_mcp).expect("catalog file")).expect("json");
+        assert_eq!(catalog_mcp["models"][0]["apply_patch_tool_type"], Value::Null);
+        assert_eq!(catalog_mcp["models"][0]["shell_type"], Value::Null);
+        assert_eq!(
+            catalog_mcp["models"][0]["input_modalities"],
             json!(["text", "image"])
         );
         let _ = std::fs::remove_dir_all(root);

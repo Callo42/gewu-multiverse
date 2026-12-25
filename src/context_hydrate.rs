@@ -54,6 +54,8 @@ pub const SNAPSHOT_FILE: &str = "context-snapshot.md";
 /// Sandboxed execution environment for `hydrate_cmd`.
 pub struct HydrateSandbox<'a> {
     pub method: Method,
+    pub workspace_read_only: bool,
+    pub tool_profile: &'a str,
     pub workspace: &'a Path,
     pub hide: &'a [std::path::PathBuf],
     pub temp: Option<&'a Path>,
@@ -100,7 +102,13 @@ pub fn hydrate(instruction: &[u8], input: &HydrateInput<'_>) -> HydratedPrompt {
         .as_deref()
         .is_some_and(|cmd| !cmd.trim().is_empty());
 
-    if !want_self && !want_open_pulls && !want_unassigned && !want_custom {
+    if !want_self
+        && !want_open_pulls
+        && !want_unassigned
+        && !want_custom
+        && !input.sandbox.workspace_read_only
+        && input.sandbox.tool_profile != "mcp-only"
+    {
         return HydratedPrompt {
             prompt: instruction.to_vec(),
             snapshot: None,
@@ -126,6 +134,12 @@ pub fn hydrate(instruction: &[u8], input: &HydrateInput<'_>) -> HydratedPrompt {
         now,
         escape_snapshot_inline(&input.redactor.redact(reason)),
     ));
+    if input.sandbox.workspace_read_only {
+        out.push_str("- workspace_access: read-only\n");
+    }
+    if input.sandbox.tool_profile == "mcp-only" {
+        out.push_str("- tool_profile: mcp-only\n");
+    }
 
     // 1. Local git workspace state (read-only, deterministic, hardened against .git/config hooks).
     if let Some(fj) = input.forgejo {
@@ -588,6 +602,11 @@ fn run_sandboxed_hydrate_cmd(
         .env(crate::confinement::ENV_METHOD, sandbox.method.as_str())
         .env(crate::confinement::ENV_COMMAND, command)
         .env(crate::confinement::ENV_WORKSPACE, sandbox.workspace);
+    if sandbox.workspace_read_only {
+        child_cmd
+            .env(crate::confinement::ENV_WORKSPACE_READ_ONLY, "1")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+    }
     if let Some(temp) = sandbox.temp {
         child_cmd.env("TMPDIR", temp);
     }
@@ -774,6 +793,8 @@ mod tests {
                 redactor: &redactor,
                 sandbox: HydrateSandbox {
                     method: Method::None,
+                    workspace_read_only: false,
+                    tool_profile: "",
                     workspace: &ws,
                     hide: &[],
                     temp: None,

@@ -1096,6 +1096,8 @@ fn lossless_multimegabyte_event_socket_transit_and_neutral_prompts() {
             redactor: &redactor,
             sandbox: HydrateSandbox {
                 method: gewu_multiverse::confinement::Method::None,
+                workspace_read_only: false,
+                tool_profile: "",
                 workspace: &ws,
                 hide: &[],
                 temp: None,

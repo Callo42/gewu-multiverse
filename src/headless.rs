@@ -200,6 +200,24 @@ fn apply_configure(
         }
         None => None,
     };
+    let requested_workspace_access = cli
+        .workspace_access
+        .as_deref()
+        .map(|value| {
+            crate::engine::settings::WorkspaceAccess::parse(value).ok_or_else(|| {
+                format!("--workspace-access must be `read-write` or `read-only` (got `{value}`)")
+            })
+        })
+        .transpose()?;
+    let requested_tool_profile = cli
+        .tool_profile
+        .as_deref()
+        .map(|value| {
+            crate::engine::settings::ToolProfile::parse(value).ok_or_else(|| {
+                format!("--tool-profile must be `default` or `mcp-only` (got `{value}`)")
+            })
+        })
+        .transpose()?;
 
     if cli.vision == Some(true) && requested_program == Some(Program::Builtin) {
         return Err(
@@ -310,6 +328,8 @@ fn apply_configure(
 
     let explicit_agent = cli.agent.as_ref().or(cli.add_role.as_ref());
     let has_per_role_only_flags = cli.wake_interval.is_some()
+        || requested_workspace_access.is_some()
+        || requested_tool_profile.is_some()
         || !cli.context_views.is_empty()
         || !cli.context_repos.is_empty()
         || !cli.context_labels.is_empty()
@@ -450,6 +470,28 @@ fn apply_configure(
                 mode: mode.clone(),
             })?;
             summary.push(format!("agent `{name}` codex sandbox set to `{mode}`"));
+        }
+
+        if let Some(access) = requested_workspace_access {
+            engine.send(Command::SetAgentWorkspaceAccess {
+                name: name.clone(),
+                access: access.id().to_owned(),
+            })?;
+            summary.push(format!(
+                "agent `{name}` workspace access set to `{}`",
+                access.id()
+            ));
+        }
+
+        if let Some(profile) = requested_tool_profile {
+            engine.send(Command::SetAgentToolProfile {
+                name: name.clone(),
+                profile: profile.id().to_owned(),
+            })?;
+            summary.push(format!(
+                "agent `{name}` tool profile set to `{}`",
+                profile.id()
+            ));
         }
 
         if let Some((base_url, model)) = conn_inputs_ready {
@@ -2805,6 +2847,10 @@ pub struct AgentStatusSummary {
     pub model: String,
     #[serde(default)]
     pub vision: bool,
+    #[serde(default)]
+    pub workspace_access: String,
+    #[serde(default)]
+    pub tool_profile: String,
     pub key_present: bool,
     pub instruction_chars: usize,
     pub provisioning: String,
@@ -2862,6 +2908,8 @@ fn build_snapshot_from_view(
             base_url: a.base_url.clone(),
             model: a.model.clone(),
             vision: a.vision,
+            workspace_access: a.workspace_access.clone(),
+            tool_profile: a.tool_profile.clone(),
             key_present: a.key_present,
             instruction_chars: a.instruction_chars,
             provisioning: match &a.provisioning {
@@ -3187,6 +3235,12 @@ pub fn run_status(cli: StatusCli) -> Result<String, String> {
             base_url,
             model,
             vision,
+            workspace_access: if saved.workspace_read_only() {
+                crate::engine::settings::WorkspaceAccess::ReadOnly.id().to_owned()
+            } else {
+                crate::engine::settings::WorkspaceAccess::ReadWrite.id().to_owned()
+            },
+            tool_profile: saved.tool_profile().id().to_owned(),
             key_present,
             instruction_chars,
             provisioning: if forgejo_reachable {
@@ -3626,6 +3680,8 @@ mod tests {
             active_program: None,
             next_program: None,
             codex_sandbox: None,
+            workspace_access: "read-write".to_owned(),
+            tool_profile: "default".to_owned(),
             pending_steers: 0,
             last_steer_summary: None,
             last_steer_at: None,

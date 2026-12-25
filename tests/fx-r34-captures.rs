@@ -85,6 +85,8 @@ fn view(count: usize) -> BoardView {
                 active_program: None,
                 next_program: None,
                 codex_sandbox: None,
+        workspace_access: "read-write".to_owned(),
+        tool_profile: "default".to_owned(),
                 pending_steers: 0,
                 last_steer_summary: None,
                 last_steer_at: None,

@@ -126,6 +126,43 @@ changes.
 
 On Landlock-confined hosts, the engine may maintain **one resident `HarnessRuntime` host per role** (`--role-runtime <spec>`), confined inside that exact role's Landlock boundary and never shared across roles. Each wakeup dispatches a fresh ephemeral session on the role's warm runtime—avoiding repeated cold start and MCP registration—while guaranteeing zero cross-round chat history carryover. Idle runtimes park automatically after `runtime_idle_secs` (default `300s`) and shut down whenever the role stops or its configuration changes. If a resident runtime is unavailable, the supervisor falls back transparently to a clean confined one-shot run.
 
+### v0.3.3 isolation and role hardening
+
+DSH's SDK and headless overlays disable `session-persistence-jsonl`,
+`session-projection-cache` and `session-checkpoint-policy`, so turns do not create
+`sessions/*/session.v4.jsonl.zstd`. Before and after every resident turn the supervisor
+clears temporary home/scratch trees and harness-specific session, spill, cache,
+attachment and log trees. Cleanup uses descriptor-relative `O_NOFOLLOW` operations,
+normalizes directory modes before removal, and unlinks symlinks rather than following
+them. A failed pre-turn scrub aborts the turn; a failed post-turn scrub recycles the
+host so the next wake receives a fresh runtime root. OpenCode stops and respawns its
+server after every turn (after best-effort session deletion), and its data, state and
+cache stores are scrubbed between turns because SQLite can retain prompt bytes after
+an HTTP session delete.
+
+Each role accepts two independent optional settings (older files omit both and retain
+`read-write` / `default`):
+
+- `workspace_access = "read-only"` makes the workspace read-only under Landlock or
+  the selected namespace mechanism. Namespace staging is also read-only and is hidden
+  after bind-backs. DSH and Codex select their own read-only modes, except that Codex
+  `full-access` retains its inner compatibility mode while outer Landlock still denies
+  workspace writes.
+- `tool_profile = "mcp-only"` implies read-only workspace access and leaves only MCP
+  tools. DSH disables local bash/filesystem/web/office/workflow/subagent plugins while
+  retaining harmless session/planning helpers (`skill`, `todo`, and goal helpers). Pi
+  uses `--no-builtin-tools`, which preserves extension/MCP tools. Codex disables local
+  shell/exec/apply-patch capabilities in `[features]` and its proxy rejects
+  unauthorized JSON or SSE tool calls, not merely their schemas. Codex keeps
+  `input_modalities` image support when vision is enabled: only the local `view_image`
+  tool is disabled, while MCP image content still works. OpenCode disables Code Mode on every MCP
+  server and uses an explicit MCP-only tool allowlist plus deny permissions. The
+  built-in engine withholds and refuses shell calls.
+
+Both settings are included in the resident runtime fingerprint and environment
+snapshot. Changing either therefore replaces the warm runtime instead of mixing
+policies across turns.
+
 ## Connection and key
 
 Each agent stores its own compatible `base_url`, `protocol`, `model` and optional
@@ -134,10 +171,21 @@ Codex sandbox choice. A change is saved for the **next** run. The running run's
 base URL, model and Codex sandbox; the transcript's `native_started` record repeats
 those facts. The board's Program screen shows the active and next facts separately.
 
-The product never passes the key as an argument. Pi and Codex use a command-backed
-credential helper that prints the run-private key file. OpenCode reads the key through
-its `{file:...}` option. DeepSeek Harness gets a run-private `.env` with `apiKeyEnv`.
-The key file is mode 0600 under the run's private tree and is removed with that tree.
+The product never passes the upstream key as an argument or into a confined process.
+Every native harness and protocol uses the supervisor-owned loopback `ModelProxy` in
+both resident and one-shot runs. The proxy accepts only loopback peers and requires a
+fresh random 256-bit per-boot token with constant-time comparison, strips incoming
+authorization headers, and adds the real credential only on the fixed upstream hop
+(`Authorization: Bearer` for OpenAI protocols and `x-api-key` for Anthropic). It does
+not follow redirects. Streaming SSE and bodies up to 32 MiB retain the existing idle
+and total timeout behavior, and proxy errors are redacted.
+
+Only the proxy token is written to the mode-0600 run-private `model.key` or DSH `.env`;
+the real upstream key remains in supervisor memory. Pi and Codex use a command-backed
+helper for that token, OpenCode reads it through `{file:...}`, and DSH uses
+`apiKeyEnv`. Transcript/event redaction covers both the real key and proxy token.
+Codex Responses namespace flattening remains part of this proxy, with optional
+MCP-only filtering; other protocols pass through without tool translation.
 
 ## Forgejo tools
 
